@@ -38,7 +38,7 @@ sh apps/cortex/check_claude.sh
 sh apps/cortex/check_elsewhere.sh
 ```
 
-Your own program goes into a folder under `apps`, with `Dep { name: "cortex", .. }` in its `package.blood`.
+Your own program goes into a folder under `apps`. It is listed in `workspace.blood`, and has `Dep { name: "cortex", .. }` in its `package.blood`.
 
 ## Run it
 

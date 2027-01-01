@@ -1,1 +1,26 @@
-Workspace { members: ["std", "pkg/**", "apps/*"] }
+/// A program of your own is one more of these.
+Workspace {
+    members: [
+        "std",
+        "apps/cortex",
+        "apps/graft",
+        "apps/poke",
+        "pkg/bsqlite",
+        "pkg/capsule",
+        "pkg/cells",
+        "pkg/cells_graft",
+        "pkg/cortex",
+        "pkg/diff",
+        "pkg/git/config",
+        "pkg/graft",
+        "pkg/graft_signed",
+        "pkg/helix",
+        "pkg/html",
+        "pkg/http",
+        "pkg/schedule",
+        "pkg/tls",
+        "pkg/tls/io",
+        "pkg/verify",
+        "pkg/walk",
+    ]
+}
