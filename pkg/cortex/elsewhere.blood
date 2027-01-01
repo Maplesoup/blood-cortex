@@ -1,0 +1,377 @@
+/// Commands that run on another machine, on the files as they are here. In the sandbox of an agent there is a command for it:
+///
+///     elsewhere 'npm test'                                    on any machine that runs commands for others
+///     elsewhere --each "api web cli" 'npm test -w {item}'     one for each, on as many machines as there are
+///     elsewhere --on gpu --bring out 'python train.py'        on one that has `gpu` in `also`; `out` comes back as it is there then
+///
+/// The other gets the files exactly as they are in the sandbox at that moment, all but git's own: no folder has to be shared. Of what it had before it
+/// keeps a copy, so only what is new is sent. What the command says comes back, and how it ended; of what it makes only what `--bring` names.
+///
+/// What runs in the sandbox makes no difference. Whoever makes one for a harness calls `elsewhere_in` for its rules, `ready_for_elsewhere` when it is there, and has
+/// `serve` beside it while it is used.
+///
+/// How it goes: the command leaves a request in a folder that the sandbox shares with its machine (`$ELSEWHERE`). The machine makes an order of that, and
+/// hands out contents by way of `Parcels` to whoever got a piece of it. What is brought back goes the same way in the other direction.
+namespace cortex
+
+/// How a machine runs commands for others: `at_once` so many, and what they may do there.
+@derive(std.Json, std.Eq) pub struct Lends { at_once: Option<u64>, may: Option<May> }
+
+const ELSEWHERE: str = "elsewhere"
+/// For the one who works in the sandbox, if there is a machine for it.
+const TELL: str = "`elsewhere 'COMMAND'` runs a command on another machine, on the files as they are here at that moment, and shows what it says. Use it for what takes long. For many at once: `elsewhere --each \"api web\" 'npm test -w {item}'`. What it makes stays there, but for what `--bring PATH` names."
+
+/// A part of a content, by what the whole hashes to.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Need { hash: str, from: u64, len: u64 }
+@derive(bind.Pack, std.Eq, std.Show) pub struct Part { need: Need, bytes: Vec<u8> }
+@derive(bind.Pack) pub struct Parcel { asks: Vec<(str, Vec<Need>)> = [], came: Vec<(str, Vec<Part>)> = [], offers: Vec<(str, str, u64)> = [], had: Vec<(str, str)> = [] }
+
+/// Where the two meet, one for each order: neither knows where the other is. Nothing here is kept: who gets no answer asks again.
+@derive(cells.Actor)
+pub service Parcels {
+    fn start(_me: cells.Id<Parcel>) -> Parcel { Parcel {} }
+    /// What piece `who` wants now, and nothing else any more.
+    fn want(mut s: Parcel, who: str, needs: Vec<Need>) -> bool {
+        s.asks.retain { a => a.0 != who }
+        s.came.retain { a => a.0 != who }
+        if !needs.is_empty() { s.asks.push((who.clone(), needs.clone())) }
+        true
+    }
+    /// What is wanted by `who`, or by anyone if that is "".
+    fn asked(mut s: Parcel, who: str) -> Vec<(str, Vec<Need>)> { let a = [(w.clone(), n.clone()) for (w, n) in s.asks if who == "" || w == who]; s.asks.retain { x => who != "" && x.0 != who }; a }
+    /// There is something to bring back: a list of files, by its hash. Says whether all of it is there.
+    fn offer(mut s: Parcel, who: str, state: str, len: u64) -> bool {
+        if s.had.any({ h => h.0 == who && h.1 == state }) { return true }
+        s.offers.retain { o => o.0 != who }
+        s.offers.push((who.clone(), state.clone(), len))
+        false
+    }
+    fn offered(mut s: Parcel) -> Vec<(str, str, u64)> { s.offers.clone() }
+    fn got(mut s: Parcel, who: str, state: str) { s.offers.retain { o => o.0 != who }; s.had.push((who.clone(), state.clone())) }
+    fn put(mut s: Parcel, who: str, parts: Vec<Part>) { s.came.push((who.clone(), parts.clone())) }
+    fn take(mut s: Parcel, who: str) -> Vec<Part> {
+        for i in 0..s.came.len() { if s.came[i].0 == who { let c = s.came.remove(i) catch { _ => return [] }; return c.1.clone() } }
+        []
+    }
+}
+/// Bytes in one message, and on their way at a time; and how many contents.
+const PART: u64 = 1_048_576
+const WINDOW: u64 = 8_388_608
+const NEEDS: u64 = 2_000
+/// Milliseconds: until what does not come is asked for again, and until whoever should send it counts as gone.
+const ANEW: u64 = 5_000
+const GONE: u64 = 60_000
+/// The same for what is brought back, as others wait meanwhile.
+const BACK: u64 = 15_000
+
+// ---- In the sandbox ----
+
+@derive(bind.Pack) struct Request { state: str, len: u64, command: str, items: Vec<str>, on: Vec<str>, bring: Vec<str>, seconds: u64 }
+/// What is known of the files, and since when: only what has changed since is read again.
+@derive(bind.Pack) struct Seen { since: i64, items: Vec<capsule.Item> }
+
+const HOW: str = "elsewhere [--on WHAT]... [--bring PATH]... [--each \"ITEM ITEM..\"] [--seconds N] 'COMMAND'\n  runs COMMAND on another machine, on the files as they are here now. {item} in it stands for each ITEM.\n  What it makes there stays there, but for what lies at PATH\n"
+
+fn word(w: str) -> str { for c in w.split("") { if c != "" && !"abcdefghijklmnopqrstuvwxyz0123456789-_=+:,./@%{}".contains(c.lower()) { return quoted(w) } }; if w == "" { "''" } else { w.clone() } }
+/// What the command `elsewhere` does.
+pub fn elsewhere(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let dir = capsule.setting("ELSEWHERE") ?? ""
+    let folder = capsule.setting("ELSEWHERE_FOLDER") ?? ""
+    if dir == "" || folder == "" { std.sys.Stdio.eprintln("elsewhere: this is for the sandbox of an agent"); return 1 }
+    let a = Request { state: "", len: 0, command: "", items: [], on: [], bring: [], seconds: 1_800 }
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--on" => { a.on.push(next); i += 1 }
+            "--bring" => { a.bring.push(next); i += 1 }
+            "--each" => { for w in next.replace("\n", " ").split(" ") { if w != "" { a.items.push(w.clone()) } }; i += 1; if a.items.is_empty() { std.sys.Stdio.eprintln("elsewhere: nothing in --each"); return 2 } }
+            "--seconds" => { a.seconds = std.num.parse_u64(next) ?? 0; i += 1 }
+            _ => {
+                if args[i].starts_with("--") { std.sys.Stdio.eprintln("elsewhere: `${args[i]}` is not understood\n$HOW"); return 2 }
+                // All that follows is the command, in quotes or not.
+                if i + 1 == args.len() { a.command = args[i].clone() } else { for w in args[i..args.len()] { a.command.push("${if a.command == "" { "" } else { " " }}${word(w)}") } }
+                break
+            }
+        }
+        i += 1
+    }
+    if a.command == "" || a.seconds == 0 { std.sys.Stdio.eprintln(HOW); return 2 }
+    try {
+        let id = asked_for(dir, folder, a)?
+        loop {
+            if (try std.sys.Fs.read("$dir/$id.done")) is .Ok(b) {
+                let _ = try std.sys.Fs.remove("$dir/$id.done")
+                let r = bind.reader(b.view_of())?
+                let (ok, text, back): (bool, str, Vec<str>) = bind.Pack.unpack(b.view_of(), mut r)?
+                for s in back { put_here(dir, folder, s)? }
+                let _ = try std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })
+                return if ok { 0 } else { 1 }
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    } catch { capsule.Refused { why, .. } => std.sys.Stdio.eprintln("elsewhere: $why"), std.sys.IoError { kind, path, .. } => std.sys.Stdio.eprintln("elsewhere: $path: $kind"), _ => std.sys.Stdio.eprintln("elsewhere: nonsense from the machine") }
+    1
+}
+fn asked_for(dir: str, folder: str, ask: Request) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { capsule.Refused, std.sys.IoError } {
+    let seen = seen_in(dir) ?? { Seen { since: 0, items: [] } }
+    // The clock of files is a little behind.
+    let since = std.sys.Clock.wall().ns - 100_000_000
+    let now = capsule.look(folder, seen.items, since_of(seen), (capsule.setting("ELSEWHERE_LEAVE") ?? "").split("\n").filter { l => l != "" })?
+    let had: Map<str, bool> = Map.new()
+    if capsule.items_in((std.sys.Fs.read("$dir/base") ?? []).view_of()) is .Some(all) { for i in all { had.insert(i.hash.clone(), true) } }
+    for i in 0..now.len() {
+        if !now[i].is_file() || had.contains(now[i].hash) || (std.sys.Fs.exists("$dir/${now[i].hash}") ?? false) { continue }
+        // It may have been written to since.
+        let bytes = std.sys.Fs.read("$folder/${now[i].path}")?
+        now[i].hash = capsule.hash_of(bytes.view_of())
+        now[i].len = bytes.len()
+        std.sys.Fs.write_atomic("$dir/${now[i].hash}", bytes)?
+    }
+    std.sys.Fs.write_atomic("$dir/seen", packed(Seen { since, items: now.clone() }))?
+    let state = capsule.items_bytes(now)
+    let a = ask.clone()
+    a.state = capsule.hash_of(state.view_of())
+    a.len = state.len()
+    std.sys.Fs.write_atomic("$dir/${a.state}", state)?
+    let id = ""
+    for b in std.sys.Random.bytes(8) ?? [] { id.push("${b.to_u64() + 100}") }
+    std.sys.Fs.write_atomic("$dir/$id.ask", packed(a))?
+    id
+}
+/// What was brought back takes the place of what is here. What is only here stays.
+fn put_here(dir: str, folder: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in capsule.items_in(std.sys.Fs.read("$dir/$state")?.view_of()) ?? [] {
+        let to = "$folder/${i.path}"
+        if i.is_file() || i.to != "" { match try std.sys.Fs.lstat(to) { .Ok(w) => if w.kind == .Dir { std.sys.Fs.remove_tree(to)? } else { std.sys.Fs.remove(to)? }, .Err(_) => () } }
+        if i.to != "" { std.sys.Fs.symlink(i.to, to)?; continue }
+        if !i.is_file() { std.sys.Fs.make_dir_all(to)?; continue }
+        let bytes = std.sys.Fs.read("$dir/${i.hash}")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, i.mode & 0o777u32)?
+        let wrote = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        wrote?
+    }
+}
+fn since_of(s: Seen) -> i64 { s.since }
+fn packed<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
+fn seen_in(dir: str) -> Option<Seen> needs { std.sys.Fs } { let b = std.sys.Fs.read("$dir/seen") catch { _ => return .None }; try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; .Some(bind.Pack.unpack(b.view_of(), mut r)?) } catch { _ => .None } }
+fn ask_in(path: str) -> Option<Request> needs { std.sys.Fs } { let b = std.sys.Fs.read(path) catch { _ => return .None }; try { let r = bind.reader(b.view_of())?; .Some(bind.Pack.unpack(b.view_of(), mut r)?) } catch { _ => .None } }
+
+// ---- On the machine that the sandbox is on ----
+
+/// Rules for a sandbox on `folder` in which there is the command `elsewhere`, if there is `agents` on this machine. `ask`: a folder of its own for what goes to and fro,
+/// which the sandbox may read, with `elsewhere` and `bin` in it. `leave`: what is not sent.
+fn elsewhere_in(mut r: capsule.Rules, ask: str, folder: str, leave: Vec<str>) needs { std.sys.Fs } fails { capsule.Refused } {
+    let me = on_path("cortex")
+    if me == "" { return }
+    let (path, not) = (capsule.setting("PATH") ?? "/usr/local/bin:/usr/bin:/bin", "")
+    for (k, v) in r.env { if k == "PATH" { path = v.clone() } }
+    for l in leave { not.push("$l\n") }
+    r.env.append_cloned([("PATH", "$ask/bin:$path"), ("ELSEWHERE", "$ask/elsewhere"), ("ELSEWHERE_FOLDER", std.sys.Fs.resolve(folder) ?? folder), ("ELSEWHERE_LEAVE", not)])
+    r.write.push("$ask/elsewhere")
+    if !me.starts_with("/usr/") && !me.starts_with("/opt/") { r.read.push(me.clone()) }
+    let _ = try std.sys.Fs.remove("$ask/bin/elsewhere")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$ask/bin/elsewhere"), .CreateNew, 0o755u32)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nexec ${quoted(me)} elsewhere \"$$@\"\n").view_of())
+        std.sys.Fs.close_quiet(move fd)
+        wrote?
+    } catch { e => fail capsule.Refused { why: "`$ask` can not be written: $e" } }
+}
+/// Before a sandbox is worked in: what it was made of.
+fn ready_for_elsewhere(b: capsule.Box, dir: str) needs { std.sys.Fs } fails { capsule.Refused } {
+    let base = capsule.base(b)?
+    let since = capsule.known_since(b)?
+    try { std.sys.Fs.write_atomic("$dir/base", capsule.items_bytes(base))?; std.sys.Fs.write_atomic("$dir/seen", packed(Seen { since, items: base }))? } catch { e => fail capsule.Refused { why: "`$dir` can not be written: $e" } }
+}
+
+/// Where the contents of a sandbox are: those of the copy it was made of, and the last one that was read.
+struct Contents { snap: str, base: Map<str, str>, hash: str, bytes: Vec<u8> }
+struct Going { id: str, work: u64, by: cells.Id<Work>, order: Order, asked: u64, brings: bool, back: Vec<(str, str)> }
+
+/// Sees to what is asked for in `dir`, until `over`. What lies there may be anything: contents are only passed on if they are what they are called.
+fn serve<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, name: str, folder: str, dir: str, over: std.sync.Mutex<bool>) needs { cells.Room, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let home = cells.machine(p)
+    let going: Vec<Going> = []
+    let c = Contents { snap: "", base: Map.new(), hash: "", bytes: [] }
+    let (looked, moved): (u64, u64) = (0, 0)
+    while !(over.with { mut o => o }) && !cells.pool_over(p) {
+        let busy = false
+        let now = now_ms()
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if !e.name.ends_with(".ask") { continue }
+            let id = e.name[0..e.name.len() - 4].clone()
+            if ask_in("$dir/${e.name}") is .Some(a) {
+                let needs: Vec<str> = [ELSEWHERE.clone()]
+                needs.append_cloned(a.on.clone())
+                let one: Vec<str> = [""]
+                let o = Order { agent: 0, call: id.clone(), what: .Away { state: a.state.clone(), len: a.len, command: a.command.clone(), bring: a.bring.clone() }, items: if a.items.is_empty() { one } else { a.items.clone() }, folder: folder.clone(), needs, limit: a.seconds * 1_000, repeat: true, single: a.items.is_empty() }
+                let work = number_for(now, "$name/${e.name}")
+                going.push(Going { id, work, by: cells.pool_start(p, Works.msg_start(work)), order: o, asked: 0, brings: !a.bring.is_empty(), back: [] })
+            }
+            let _ = try std.sys.Fs.remove("$dir/${e.name}")
+        }
+        for g in going { if g.asked == 0 { for n in [g.work, back_of(g.work)] { let _ = cells.pool_start_as(p, n, Parcels.msg_start()) } } }
+        for i in 0..going.len() {
+            let w = going[i].work
+            if cells.pool_ask(p, Parcels.at(home, w), Parcels.msg_asked(""), std.time.seconds(5)) is .Got(all) {
+                for (who, needs) in all { busy = true; of_sandbox(name, mut c); hand_over(p, home, w, who, needs, dir, mut c) }
+            }
+            if going[i].brings { if cells.pool_ask(p, Parcels.at(home, back_of(w)), Parcels.msg_offered(), std.time.seconds(5)) is .Got(all) { for (who, state, len) in all {
+                busy = true
+                if try { fetch_all(p, home, back_of(w), who, state, len, dir)?; true } catch { _ => false } { going[i].back.retain { b => b.0 != who }; going[i].back.push((who.clone(), state.clone())); cells.pool_send(p, Parcels.at(home, back_of(w)), Parcels.msg_got(who.clone(), state.clone())) }
+            } } }
+            // It may have been forgotten with the node that it was on.
+            if now - going[i].asked > 2_000 { let _ = cells.pool_ask(p, going[i].by, Works.msg_begin(going[i].order, going[i].asked != 0), std.time.seconds(5)); going[i].asked = now }
+        }
+        if now - looked > 100 {
+            looked = now
+            let done: Vec<str> = []
+            for g in going {
+                if cells.pool_ask(p, g.by, Works.msg_outcome(), std.time.seconds(5)) is .Got(.Some(x)) {
+                    let (ok, text) = x
+                    let back: Vec<str> = [s.clone() for (_, s) in g.back]
+                    if try { std.sys.Fs.write_atomic("$dir/${g.id}.done", packed((ok, text, back)))?; true } catch { _ => false } { done.push(g.id.clone()); cells.pool_send(p, g.by, Works.msg_drop()) }
+                }
+            }
+            going.retain { g => !done.contains(g.id) }
+        }
+        // While contents are under way the next question comes soon.
+        if busy { moved = now }
+        std.sys.Clock.sleep(std.time.millis(if now - moved < 1_000 { 5 } else { 50 }))
+    }
+}
+fn back_of(work: u64) -> u64 { number_for(work, "back") }
+fn fetch_all<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, home: u64, at: u64, who: str, state: str, len: u64, dir: str) needs { cells.Room, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { capsule.Refused, std.sys.IoError } {
+    fetch(p, home, at, who, [(state.clone(), len)], dir, BACK)?
+    let all: Map<str, u64> = Map.new()
+    for i in capsule.items_in(std.sys.Fs.read("$dir/$state")?.view_of()) ?? [] { if i.is_file() && !(std.sys.Fs.exists("$dir/${i.hash}")?) { all.insert(i.hash.clone(), i.len) } }
+    fetch(p, home, at, who, [(h.clone(), n) for (h, n) in all.entries()], dir, BACK)?
+}
+fn of_sandbox(name: str, mut c: Contents) needs { std.sys.Fs } {
+    if (try capsule.find(name)) is .Ok(b) { if b.snap != c.snap { c.snap = b.snap.clone(); c.base = Map.new(); for i in capsule.base(b) ?? [] { if i.is_file() { c.base.insert(i.hash.clone(), capsule.base_file(b, i.path) ?? "") } } } }
+}
+fn hand_over<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, home: u64, work: u64, who: str, needs: Vec<Need>, dir: str, mut c: Contents) needs { cells.Room, std.sys.Fs } {
+    let (parts, size): (Vec<Part>, u64) = ([], 0)
+    for n in needs {
+        if c.hash != n.hash {
+            if n.hash.contains("/") { continue }
+            let bytes = std.sys.Fs.read(c.base.lookup(n.hash) ?? "$dir/${n.hash}") catch { _ => continue }
+            if capsule.hash_of(bytes.view_of()) != n.hash { continue }
+            c.hash = n.hash.clone()
+            c.bytes = bytes
+        }
+        if n.from + n.len > c.bytes.len() { continue }
+        if size > 0 && size + n.len > PART { cells.pool_send(p, Parcels.at(home, work), Parcels.msg_put(who.clone(), parts)); parts = []; size = 0 }
+        parts.push(Part { need: n.clone(), bytes: c.bytes[n.from..n.from + n.len].to_vec() })
+        size += n.len
+    }
+    if !parts.is_empty() { cells.pool_send(p, Parcels.at(home, work), Parcels.msg_put(who.clone(), parts)) }
+}
+
+// ---- On the machine that runs it ----
+
+fn away_prefix(machine: str) -> str { "away-${plain_name(machine)}-" }
+/// Those that an earlier life of this machine has left.
+fn sweep_away(machine: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { for b in capsule.all() ?? [] { if b.name.starts_with(away_prefix(machine)) { let _ = try capsule.discard(b) } } }
+
+fn run_away<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, machine: str, m: Lends, piece: Piece, state: str, len: u64, command: str, bring: Vec<str>, arriving: std.sync.Mutex<u64>) -> (bool, str)
+    needs { cells.Room, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } {
+    let name = "${away_prefix(machine)}${piece.work}-${piece.item}"
+    let rules = capsule.Rules { seconds: std.num.max(piece.limit / 1_000, 1) }
+    if m.may is .Some(x) { allowed(mut rules, x) }
+    let who = "${piece.item} on $machine"
+    let r = try {
+        // One after another: what the first has brought is there for the next.
+        let b = arriving.with { mut _n => try landed(p, piece, who, state, len, name, rules) }?
+        let r = capsule.run(b, command.replace("{item}", quoted(piece.name)))?
+        let text = last_part(r.text)
+        if text.trim() == "" { text = "(no output)" }
+        if r.timed_out { text.push("\n\nThe command was stopped after ${rules.seconds} seconds.") } else if r.code != 0i32 { text.push("\n\nExit code: ${r.code}") }
+        let h = capsule.hints(b, r)
+        if h != "" { text.push("\n\n$h") }
+        if !bring.is_empty() { text.push(give_back(p, piece, b, bring)?) }
+        (r.ok(), text)
+    } catch { e => (false, "it could not be run on $machine: ${e.why}") }
+    if (try capsule.find(name)) is .Ok(b) { let _ = try capsule.discard(b) }
+    r
+}
+/// Has what lies at `bring` brought to whoever asked, and says what was not there.
+fn give_back<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, piece: Piece, b: capsule.Box, bring: Vec<str>) -> str
+    needs { cells.Room, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { capsule.Refused } {
+    let (all, where) = capsule.state_of(b, [])?
+    let (items, said): (Vec<capsule.Item>, str) = ([], "")
+    let paths: Vec<str> = [slim(x) for x in bring]
+    for x in paths { if !all.any({ i => i.path == x }) { said.push("\n\nThere is nothing at `$x` to bring") } }
+    // With the folders that they lie in.
+    for i in all { if paths.any({ x => i.path == x || i.path.starts_with("$x/") || (x.starts_with("${i.path}/") && !i.is_file()) }) { items.push(i.clone()) } }
+    let bytes = capsule.items_bytes(items)
+    let (state, len, at, who) = (capsule.hash_of(bytes.view_of()), bytes.len(), back_of(piece.work), "${piece.item}")
+    let c = Contents { snap: "", base: where, hash: state.clone(), bytes: bytes.clone() }
+    capsule.keep_blob(state, bytes)?
+    c.base.insert(state.clone(), "${capsule.home()?}/blobs/$state")
+    let (heard, told) = (now_ms(), 0u64)
+    loop {
+        let now = now_ms()
+        if cells.pool_over(p) || now - heard > GONE { fail capsule.Refused { why: "interrupted: nobody took what it made" } }
+        if now - told > 200 { told = now; if cells.pool_ask(p, Parcels.at(piece.home, at), Parcels.msg_offer(who.clone(), state.clone(), len), std.time.seconds(5)) is .Got(true) { return said } }
+        if cells.pool_ask(p, Parcels.at(piece.home, at), Parcels.msg_asked(who.clone()), std.time.seconds(5)) is .Got(asks) { for (w, needs) in asks { heard = now; hand_over(p, piece.home, at, w, needs, "", mut c) } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+fn slim(p: str) -> str { let x = if p.starts_with("./") { p[2..p.len()].clone() } else { p.clone() }; while x.len() > 1 && x.ends_with("/") { x = x[0..x.len() - 1].clone() }; x }
+fn landed<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, piece: Piece, who: str, state: str, len: u64, name: str, rules: capsule.Rules) -> capsule.Box
+    needs { cells.Room, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { capsule.Refused } {
+    let list = capsule.blob(state)
+    if list is .None { fetch(p, piece.home, piece.work, who, [(state.clone(), len)], "", GONE)?; list = capsule.blob(state) }
+    let bytes = list ?? { fail capsule.Refused { why: "the list of files did not get here" } }
+    let items = capsule.items_in(bytes.view_of()) ?? { fail capsule.Refused { why: "the list of files can not be read" } }
+    for _ in 0..3 {
+        fetch(p, piece.home, piece.work, who, [(i.hash.clone(), i.len) for i in capsule.lacking(piece.folder, items)?], "", GONE)?
+        match try capsule.open_items(piece.folder, piece.folder, items, name, rules) { .Ok(b) => return b, .Err(e) => if e.cause != .Lacking { fail e } }
+    }
+    fail capsule.Refused { why: "files that were sent are gone again" }
+}
+/// Gets contents, by hash and length, into the folder `into`, or to where sandboxes are kept if that is "".
+fn fetch<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, home: u64, work: u64, who: str, all: Vec<(str, u64)>, into: str, gone: u64) needs { cells.Room, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { capsule.Refused } {
+    let todo: Vec<Need> = []
+    let long: Map<str, u64> = Map.new()
+    for (hash, len) in all {
+        long.insert(hash.clone(), len)
+        if len == 0 { kept_at(into, hash, [])?; continue }
+        let from: u64 = 0
+        while from < len { let n = std.num.min(PART, len - from); todo.push(Need { hash: hash.clone(), from, len: n }); from += n }
+    }
+    let at: u64 = 0
+    // The parts of a content follow each other.
+    let whole: Vec<u8> = []
+    while at < todo.len() {
+        let (needs, size): (Vec<Need>, u64) = ([], 0)
+        while at < todo.len() && needs.len() < NEEDS && (size == 0 || size + todo[at].len <= WINDOW) { size += todo[at].len; needs.push(todo[at].clone()); at += 1 }
+        let (began, asked) = (now_ms(), 0u64)
+        let left: Map<str, bool> = Map.new()
+        for n in needs { left.insert("${n.hash}/${n.from}", true) }
+        let got: Map<str, Vec<u8>> = Map.new()
+        while left.len() > 0 {
+            if cells.pool_over(p) { fail capsule.Refused { why: "interrupted: the machine stopped" } }
+            let now = now_ms()
+            if now - began > gone { fail capsule.Refused { why: "interrupted: the files did not come, as whoever has them may be gone" } }
+            if now - asked > ANEW { asked = now; let rest: Vec<Need> = []; for n in needs { if left.contains("${n.hash}/${n.from}") { rest.push(n.clone()) } }; let _ = cells.pool_ask(p, Parcels.at(home, work), Parcels.msg_want(who.clone(), rest), std.time.seconds(5)) }
+            if cells.pool_ask(p, Parcels.at(home, work), Parcels.msg_take(who.clone()), std.time.seconds(5)) is .Got(parts) {
+                for x in parts { let k = "${x.need.hash}/${x.need.from}"; if left.contains(k) && x.bytes.len() == x.need.len { let _ = left.remove(k); got.insert(k, x.bytes.clone()); began = now; asked = now } }
+                if parts.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+            }
+        }
+        for n in needs {
+            if n.from == 0 { whole = Vec.with_capacity(std.num.min(long.lookup(n.hash) ?? 0, 1_073_741_824)) }
+            whole.append_copy(got.lookup("${n.hash}/${n.from}") ?? [])
+            if n.from + n.len == (long.lookup(n.hash) ?? 0) { kept_at(into, n.hash, whole)?; whole = [] }
+        }
+    }
+}
+fn kept_at(into: str, hash: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { capsule.Refused } {
+    if into == "" { capsule.keep_blob(hash, bytes)?; return }
+    if hash.contains("/") || capsule.hash_of(bytes.view_of()) != hash { fail capsule.Refused { why: "a file has changed on its way" } }
+    try { std.sys.Fs.write_atomic("$into/$hash", bytes)? } catch { e => fail capsule.Refused { why: "`$into` can not be written: $e" } }
+}

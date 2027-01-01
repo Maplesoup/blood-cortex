@@ -1,0 +1,186 @@
+/// What an agent has been through, and what it does next. Nothing here waits, saves or sends: it is plain values, so that every
+/// course of events can be tried in a test.
+///
+/// A talk is what its events make of it, one after the other. They are saved before anything is done about them, so an agent that
+/// crashed reads them again and goes on. The rules are those of the session runner of opencode (MIT, see `NOTICE.md`): one request
+/// to the model is a step; what is said meanwhile is heard at the next step if it is to steer, and otherwise when the turn is over.
+namespace cortex
+
+/// Who an agent is. `check`: a command that has to go well before what Claude Code has changed comes to the folder, such as `npm test`. `folder` is where it works, and only a machine that has it can lend it a hand there.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Settings { model: str = "claude-sonnet-5-6", system: str = "", folder: str = "", check: str = "", steps: u64 = 100, tools: Vec<str> = [] }
+/// Something said to an agent. The same `key` counts once, however often it comes. `back` is the agent whose call `call` this is, which hears how it ends.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Input { key: str, text: str, steer: bool = false, back: u64 = 0, call: str = "", settings: Option<Settings> = .None }
+
+/// The model wants tool `tool` to run, with `input` as JSON.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Call { id: str, tool: str, input: str }
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Finish { Stop, Tools, Length, Refused,
+    /// There was no answer, only for Claude Code: it was interrupted, or could not go on there and then.
+    Broken, Spent }
+@derive(bind.Pack, std.Eq, std.Show) pub struct Said { text: str = "", calls: Vec<Call> = [], finish: Finish = .Stop, tokens_in: u64 = 0, tokens_out: u64 = 0,
+    /// By which Claude Code knows this talk, on the machine where it was.
+    session: str = "" }
+
+@derive(bind.Pack, std.Eq, std.Show) pub enum Event {
+    /// A request goes to the model, with what it has not heard before.
+    Step { took: Vec<Input>, note: str },
+    Said { said: Said },
+    /// These calls are handed out. From here on they may have been carried out.
+    Began { calls: Vec<str> },
+    Ended { call: str, text: str, failed: bool },
+    /// The turn is over: `why` is "", or what went wrong.
+    Over { why: str },
+}
+
+@derive(bind.Pack, std.Eq, std.Show) pub struct Outcome { call: str, text: str, failed: bool }
+/// What the model is told, in order.
+@derive(bind.Pack, std.Eq, std.Show) pub enum Line { User { text: str }, Agent { said: Said }, Results { all: Vec<Outcome> } }
+
+@derive(bind.Pack, std.Eq, std.Show) pub struct Open { call: Call, began: bool = false, result: Option<Outcome> = .None }
+
+@derive(bind.Pack, std.Eq, std.Show) pub struct Talk {
+    settings: Settings = Settings {}
+    lines: Vec<Line> = []
+    /// What it has heard, by key: how that ended, once it has.
+    heard: Map<str, str> = Map.new()
+    /// Of the turn under way: whom to tell, and which keys it is about.
+    owed: Vec<Input> = []
+    /// Said to it and not heard yet.
+    waiting: Vec<Input> = []
+    open: Vec<Open> = []
+    on: bool = false
+    /// A request to the model has no answer yet. `steps` counts all there ever were, `step` those of this turn.
+    asking: bool = false, steps: u64 = 0, step: u64 = 0
+    /// Answers in a row that were cut off, and that were empty.
+    cut: u64 = 0, empty: u64 = 0
+    /// What the model is told if its last answer was lost.
+    lost: str = ""
+    tokens_in: u64 = 0, tokens_out: u64 = 0
+}
+
+pub const CUT: str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+pub const EMPTY: str = "Your previous response had no visible output. Continue and produce a visible response."
+pub const LAST: str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
+
+/// Something is said to it. `false` if it knows that already.
+pub fn Talk.hear(mut t: Talk, i: Input) -> bool {
+    if t.heard.contains(i.key) { return false }
+    for w in t.waiting { if w.key == i.key { return false } }
+    t.waiting.push(i.clone())
+    true
+}
+
+pub fn Talk.last_step(t: Talk) -> bool { t.step >= t.settings.steps }
+
+/// What `e` makes of it.
+pub fn Talk.take(mut t: Talk, e: Event) {
+    match e {
+        .Step { took, note } => {
+            if !t.on { t.on = true; t.step = 0; t.cut = 0; t.empty = 0 }
+            if took.len() > 0 { t.step = 0; t.cut = 0; t.empty = 0 }
+            for i in took {
+                if i.settings is .Some(s) { if t.steps == 0 { t.settings = s.clone() } }
+                t.waiting.retain { w => w.key != i.key }
+                t.heard.insert(i.key.clone(), "")
+                t.owed.push(i.clone())
+                t.lines.push(.User { text: i.text.clone() })
+            }
+            if note != "" { t.lines.push(.User { text: note.clone() }) }
+            t.asking = true; t.steps += 1; t.step += 1; t.lost = ""
+        }
+        .Said { said } => {
+            if !t.asking { return }
+            t.asking = false
+            t.tokens_in += said.tokens_in; t.tokens_out += said.tokens_out
+            if said.finish == .Broken { t.lost = BROKEN.clone(); t.cut += 1; return }
+            if said.finish == .Spent { t.lost = SPENT_NOTE.clone(); return }
+            t.cut = if said.finish == .Length { t.cut + 1 } else { 0 }
+            t.empty = if said.text.trim() == "" && said.calls.is_empty() { t.empty + 1 } else { 0 }
+            // An empty answer is nothing to repeat to the model, which would refuse it.
+            if t.empty == 0 { t.lines.push(.Agent { said: said.clone() }) }
+            for c in said.calls { t.open.push(Open { call: c.clone() }) }
+        }
+        .Began { calls } => for i in 0..t.open.len() { if calls.contains(t.open[i].call.id) { t.open[i].began = true } }
+        .Ended { call, text, failed } => {
+            for i in 0..t.open.len() { if t.open[i].call.id == call && t.open[i].result is .None { t.open[i].result = .Some(Outcome { call: call.clone(), text: text.clone(), failed }) } }
+            for o in t.open { if o.result is .None { return } }
+            if t.open.is_empty() { return }
+            let all: Vec<Outcome> = []
+            for o in t.open { if o.result is .Some(r) { all.push(r.clone()) } }
+            t.lines.push(.Results { all })
+            t.open = []
+        }
+        .Over { why } => {
+            t.on = false; t.asking = false
+            // No call may stay without a result, or the model refuses all that comes after.
+            if !t.open.is_empty() {
+                let all: Vec<Outcome> = []
+                for o in t.open { all.push(match o.result { .Some(r) => r.clone(), .None => Outcome { call: o.call.id.clone(), text: "Tool execution interrupted", failed: true } }) }
+                t.lines.push(.Results { all })
+                t.open = []
+            }
+            let end = if why != "" { "It did not finish: $why" } else { t.last_words() }
+            for i in t.owed { t.heard.insert(i.key.clone(), end.clone()) }
+            t.owed = []
+        }
+    }
+}
+/// What it said last.
+pub fn Talk.last_words(t: Talk) -> str { let out = ""; for l in t.lines { if l is .Agent { said } { if said.text.trim() != "" { out = said.text.clone() } } }; if out == "" { "Done." } else { out } }
+/// Whether `key` has been dealt with, and what came of it.
+pub fn Talk.ended(t: Talk, key: str) -> Option<str> {
+    for i in t.owed { if i.key == key { return .None } }
+    if t.heard.lookup(key) is .Some(x) { .Some(x.clone()) } else { .None }
+}
+
+/// What is to be done now.
+@derive(std.Eq, std.Show) pub enum Next {
+    /// Nothing, until somebody says something, or what is under way has ended.
+    Rest,
+    /// Save these first.
+    Save { events: Vec<Event> },
+    /// Ask the model.
+    Ask,
+    /// See to these calls.
+    Run { calls: Vec<Call> },
+}
+
+pub fn Talk.next(t: Talk) -> Next {
+    if t.asking { return .Ask }
+    if !t.open.is_empty() {
+        if t.on && t.last_step() { return .Save { events: [.Ended { call: o.call.id.clone(), text: "Tools are disabled on the last step.", failed: true } for o in t.open if o.result is .None] } }
+        let fresh: Vec<str> = [o.call.id.clone() for o in t.open if !o.began]
+        if !fresh.is_empty() { return .Save { events: [.Began { calls: fresh }] } }
+        return .Run { calls: [o.call.clone() for o in t.open if o.result is .None] }
+    }
+    let steers: Vec<Input> = [w.clone() for w in t.waiting if w.steer]
+    if t.on {
+        if !steers.is_empty() { return .Save { events: [.Step { took: steers, note: t.lost.clone() }] } }
+        if t.lost != "" { return .Save { events: [if t.cut > 2 { .Over { why: "it was interrupted three times" } } else if t.last_step() { .Over { why: "it ran out of steps" } } else { .Step { took: [], note: t.lost.clone() } }] } }
+        if t.cut > 2 { return .Save { events: [.Over { why: "the response was still cut off after two more tries" }] } }
+        if t.empty > 2 { return .Save { events: [.Over { why: "the response was still empty after two more tries" }] } }
+        if t.last_step() { return .Save { events: [.Over { why: "" }] } }
+        let called = if t.lines.is_empty() { false } else { t.lines[t.lines.len() - 1] is .Results { .. } }
+        if t.empty > 0 { return .Save { events: [.Step { took: [], note: EMPTY.clone() }] } }
+        if called { return .Save { events: [.Step { took: [], note: "" }] } }
+        if t.cut > 0 { return .Save { events: [.Step { took: [], note: CUT.clone() }] } }
+        return .Save { events: [.Over { why: "" }] }
+    }
+    if t.waiting.is_empty() { return .Rest }
+    // A new turn: all that steers, or else the first in the queue.
+    .Save { events: [.Step { took: if steers.is_empty() { [t.waiting[0].clone()] } else { steers }, note: "" }] }
+}
+
+/// Whether the model could be asked with these lines: every call has its result right after it, and nothing else has one.
+pub fn sound(lines: Vec<Line>) -> bool {
+    let owed: Vec<str> = []
+    for l in lines {
+        match l {
+            .Results { all } => { if all.len() != owed.len() { return false }; for r in all { if !owed.contains(r.call) { return false } }; owed = [] }
+            _ => {
+                if !owed.is_empty() { return false }
+                if l is .Agent { said } { owed = [c.id.clone() for c in said.calls] }
+            }
+        }
+    }
+    owed.is_empty()
+}

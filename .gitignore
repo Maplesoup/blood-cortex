@@ -1,0 +1,21 @@
+# What setup.sh fetches, and what is built.
+/std/
+/apps/graft/
+/apps/poke/
+/pkg/bsqlite/
+/pkg/capsule/
+/pkg/cells/
+/pkg/cells_graft/
+/pkg/diff/
+/pkg/git/
+/pkg/graft/
+/pkg/graft_signed/
+/pkg/helix/
+/pkg/html/
+/pkg/http/
+/pkg/schedule/
+/pkg/tls/
+/pkg/verify/
+/pkg/walk/
+/releases/
+/.graft/

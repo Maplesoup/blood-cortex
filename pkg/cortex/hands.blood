@@ -1,0 +1,255 @@
+/// What a machine does for agents: it runs commands, and reads and changes files. What is said about files follows opencode (MIT, see `NOTICE.md`).
+///
+/// Files are only touched inside the folder of the agent. A command may do whatever the program that runs it may: that is no sandbox.
+namespace cortex
+
+/// What this machine lends to agents. `name` has to differ from that of any other. Each folder is offered as `folder:PATH`, and holds the same on
+/// all machines that offer it. `also`: what else there is, such as `browser`, for work that needs it.
+pub struct Machine { name: str, folders: Vec<str>, also: Vec<str> = [], commands: u64 = 4, files: u64 = 4
+    /// If agents may have Claude Code work here.
+    claude: Option<ClaudeCode> = .None
+    /// If it runs commands on files that others have.
+    elsewhere: Option<Lends> = .None }
+
+/// What is under way here, by work and item.
+struct Desk { at: std.sync.Mutex<Vec<(u64, u64, u64)>>, todo: std.sync.Channel<Piece> }
+
+const POLL: std.time.Duration = std.time.millis(50)
+
+/// Takes work from the board and does it, until the pool is over. Files have hands of their own: a read is not to wait for long commands.
+pub fn lend<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+    let folders: Vec<str> = ["folder:$f" for f in m.folders]
+    // One that is started again is another: what it was at is not under way any more.
+    let start = now_ms()
+    let (files, commands, claude) = (folders.clone(), folders.clone(), folders)
+    let away: Vec<str> = [ELSEWHERE.clone()]
+    files.push("files")
+    commands.push("shell")
+    for a in m.also { commands.push(a.clone()); away.push(a.clone()) }
+    scope {
+        let a = fork { hands(p, "${m.name}/files/$start", files, m.files, .None, .None) }
+        let d = fork { if m.elsewhere is .Some(x) { sweep_away(m.name); hands(p, "${m.name}/elsewhere/$start", away, x.at_once ?? 2, .None, .Some((m.name.clone(), x.clone()))) } }
+        let b = fork { if m.claude is .Some(x) { let c = x.clone(); c.machine = .Some(m.name.clone()); if boxed(c) { sweep(c) }; hands(p, "${m.name}/claude/$start", claude, c.at_once ?? 1, .Some(c.clone()), .None) } }
+        hands(p, "${m.name}/commands/$start", commands, m.commands, .None, .None)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move d)
+    }
+}
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, name: str, offers: Vec<str>, at_once: u64, claude: Option<ClaudeCode>, lends: Option<(str, Lends)>) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+    if at_once == 0 { return }
+    let at: std.sync.Mutex<Vec<(cells.Id<Work>, u64, u64)>> = std.sync.Mutex.new([])
+    let arriving: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let todo: std.sync.Channel<Piece> = std.sync.Channel.new(0)
+    // Until when Claude Code is of no use here, and whether it has been seen to be since.
+    let rest: std.sync.Mutex<(u64, bool)> = std.sync.Mutex.new((0, false))
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for _ in 0..at_once {
+            ts.push(fork {
+                loop {
+                    let piece = todo.recv() catch { _ => break }
+                    if !(cells.pool_ask(p, piece.by, Works.msg_may(piece.item), std.time.seconds(5)) is .Got(true)) { at.with { mut v => v.retain { x => x != (piece.by, piece.work, piece.item) } }; continue }
+                    let said: std.sync.Mutex<(bool, str)> = std.sync.Mutex.new((false, "the tool crashed"))
+                    let _ = std.tasks.catch_trap { => let r = if piece.what is .Claude { agent, new, all, session, model, system, check } { if claude is .Some(c) { if boxed(c) { run_boxed(p, c, piece, agent, new, all, session, model, system, check) } else { run_claude(c, piece, new, all, session, model, system) } } else { perform(piece) } } else if piece.what is .Away { state, len, command, bring } { if lends is .Some((machine, b)) { run_away(p, machine, b, piece, state, len, command, bring, arriving) } else { perform(piece) } } else { perform(piece) }; said.with { mut s => s = r } }
+                    let (ok, text) = std.sync.Mutex.into_inner(move said)
+                    if claude is .Some(_) && !ok && text.starts_with(AGAIN) { let until = now_ms() + SPENT; rest.with { mut r => r = (until, true) } }
+                    // Until its order has heard, this counts as being at it: so nobody else is given the piece.
+                    while !cells.pool_over(p) {
+                        if cells.pool_ask(p, piece.by, Works.msg_done(piece.item, ok, text.clone()), std.time.seconds(5)) is .Got(true) { break }
+                        // Its order is gone. Whoever has it next finds this.
+                        if Store.keep(piece.work, piece.item, ok, text) { break }
+                        std.sys.Clock.sleep(std.time.millis(200))
+                    }
+                    at.with { mut v => v.retain { x => x != (piece.by, piece.work, piece.item) } }
+                }
+            })
+        }
+        while !cells.pool_over(p) {
+            let busy = at.with { mut v => v.clone() }
+            let offered = offers.clone()
+            if claude is .Some(c) { match fit(c, rest, busy.is_empty()) { .Ready => offered.push(CLAUDE_CODE.clone()), .Spent => offered.push("~$CLAUDE_CODE"), .Unfit => () } }
+            let more = cells.pool_ask(p, board(cells.machines(p)), Board.msg_take(name.clone(), offered, at_once - busy.len(), busy, now_ms()), std.time.seconds(2))
+            if more is .Got(all) { for x in all { at.with { mut v => v.push((x.by, x.work, x.item)) }; let _ = todo.try_send(x.clone()) } }
+            std.sys.Clock.sleep(POLL)
+        }
+        // What Claude Code does here ends, as somebody else will be asked to go on with it.
+        if claude is .Some(_) { let left = at.with { mut v => v.clone() }; for (_, work, _) in left { stop_claude(work) } }
+        todo.close()
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release<Piece>(move todo)
+    let _ = std.sync.Mutex.into_inner(move at)
+    let _ = std.sync.Mutex.into_inner(move rest)
+    let _ = std.sync.Mutex.into_inner(move arriving)
+}
+
+enum Fit { Ready, Spent, Unfit }
+/// Whether Claude Code can be given something to do now. That it is signed in is looked at once, and after each time that it could not go on.
+fn fit(c: ClaudeCode, rest: std.sync.Mutex<(u64, bool)>, idle: bool) -> Fit needs { std.sys.Process, std.sys.Clock } {
+    let (until, seen) = rest.with { mut r => r }
+    if now_ms() < until { return if seen { .Spent } else { .Unfit } }
+    if until == 0 && seen { return .Ready }
+    // That may take a while, and a machine that says nothing meanwhile would lose what it is at.
+    if !idle { return if seen { .Spent } else { .Unfit } }
+    let ok = claude_ready(c)
+    let next = if ok { 0u64 } else { now_ms() + UNFIT }
+    rest.with { mut r => r = (next, ok) }
+    if ok { .Ready } else { .Unfit }
+}
+
+/// Does one piece, and says whether that went well, and what the model hears.
+pub fn perform(p: Piece) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    match p.what {
+        .Shell { command } => command_in(p.folder, command.replace("{item}", quoted(p.name)), p.limit)
+        .Claude { .. } => (false, "there is no Claude Code here")
+        .Away { .. } => (false, "this machine runs nothing for others")
+        .File { tool, input } => match tool {
+            "read" => read_file(p.folder, input)
+            "write" => write_file(p.folder, input)
+            "edit" => edit_file(p.folder, input)
+            "search" => search_files(p.folder, input, p.limit)
+            _ => (false, "There is no tool `$tool`")
+        }
+    }
+}
+/// As one word for the shell, whatever is in it.
+fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+fn command_in(folder: str, command: str, limit: u64) -> (bool, str) needs { std.sys.Process } {
+    // `timeout` ends what the command has started, too.
+    let c = std.sys.command("timeout")
+    c.args = ["-k", "2", "${std.num.max(limit / 1_000, 1)}", "/bin/sh", "-c", "unset CLAUDE_CODE_OAUTH_TOKEN; exec 2>&1\n$command"]
+    c.cwd = folder.clone()
+    let out = std.sys.Process.run_status(c) catch { e => return (false, "The command could not be run: ${e}") }
+    let text = last_part(out.stdout)
+    if text.trim() == "" { text = "(no output)" }
+    match out.status {
+        .Code { code: 0 } => (true, text)
+        .Code { code: 124 } => (false, "$text\n\nThe command was stopped after ${limit / 1_000} seconds.")
+        .Code { code } => (false, "$text\n\nExit code: $code")
+        .Signal { number } => (false, "$text\n\nEnded by signal $number")
+        .Unknown => (false, text)
+    }
+}
+/// Of output the end matters most.
+fn last_part(t: str) -> str {
+    let (at, lines) = (t.len(), 0u64)
+    while at > 0 && t.len() - at < MOST_BYTES - 1_000 && lines < MOST_LINES - 10 { at -= 1; if t.byte(at) == 10u8 { lines += 1 } }
+    if at == 0 { return t.clone() }
+    while at < t.len() && (t.byte(at) & 0xC0u8) == 0x80u8 { at += 1 }
+    "(the first $at of ${t.len()} bytes are left out)\n${t[at..t.len()]}"
+}
+
+@derive(std.Json) struct ReadIn { path: str, offset: Option<u64>, limit: Option<u64> }
+@derive(std.Json) struct WriteIn { path: str, content: str }
+@derive(std.Json) struct EditIn { path: str, oldString: str, newString: str, replaceAll: Option<bool> }
+@derive(std.Json) struct SearchIn { pattern: str, path: Option<str> }
+
+/// Where `path` is, if that is inside `folder`, also after following links.
+fn inside(folder: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = if path.starts_with("/") { path.clone() } else { "$folder/$path" }
+    let parts: Vec<str> = []
+    for w in full.split("/") { if w == "" || w == "." { continue }; if w == ".." { let _ = try parts.pop(); continue }; parts.push(w.clone()) }
+    let made = ""
+    for w in parts { made.push("/"); made.push(w) }
+    // Whatever of it is there already says where the rest would go.
+    let (there, rest) = (made.clone(), "")
+    loop {
+        if there == "" { return .None }
+        if std.sys.Fs.exists(there) ?? false { break }
+        let i = there.rfind("/") ?? { return .None }
+        rest = "${there[i..there.len()]}$rest"
+        there = there[0..i].clone()
+    }
+    let real = std.sys.Fs.resolve(there) ?? { return .None }
+    let root = std.sys.Fs.resolve(folder) ?? { return .None }
+    if real == root || real.starts_with("$root/") { .Some("$real$rest") } else { .None }
+}
+fn outside_of(folder: str, path: str) -> (bool, str) { (false, "$path is not inside $folder") }
+fn wrong(tool: str, e: std.json.Bad) -> (bool, str) { (false, "Invalid tool arguments for `$tool`: ${e.format()}") }
+fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .Dir } catch { _ => false } }
+
+fn read_file(folder: str, input: str) -> (bool, str) needs { std.sys.Fs } {
+    let i = std.json.decode<ReadIn>(input) catch { e => return wrong("read", e) }
+    let path = inside(folder, i.path) ?? { return outside_of(folder, i.path) }
+    if !(std.sys.Fs.exists(path) ?? false) { return (false, "File not found: ${i.path}") }
+    if is_dir(path) {
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(path) ?? [] { names.push(if e.kind == .Dir { "${e.name}/" } else { e.name.clone() }) }
+        names.sort()
+        let out = ""
+        for n in names { out.push(n); out.push("\n") }
+        return (true, if out == "" { "(an empty folder)" } else { out })
+    }
+    let bytes = std.sys.Fs.read(path) ?? { return (false, "${i.path} cannot be read") }
+    let text = std.text.from_utf8(bytes) ?? { return (false, "${i.path} is not a text file") }
+    let from = std.num.max(i.offset ?? 1, 1)
+    let most = std.num.min(i.limit ?? MOST_LINES, MOST_LINES)
+    let (out, n) = ("", 0u64)
+    for l in text.lines() {
+        n += 1
+        if n < from { continue }
+        if n >= from + most || out.len() + l.len() > MOST_BYTES - 2_000 {
+            if n == from { return (true, "$n: ${l[0..cut_at(l, MOST_BYTES - 2_000)]}\n\n(line $n is longer than can be shown. Use `shell` to see the rest)") }
+            out.push("\n(there is more. Use `offset`: $n to go on)")
+            return (true, out)
+        }
+        out.push("$n: $l\n")
+    }
+    if n < from && n > 0 { return (false, "${i.path} has only $n lines") }
+    (true, if out == "" { "(an empty file)" } else { out })
+}
+fn cut_at(t: str, n: u64) -> u64 { let at = std.num.min(n, t.len()); while at > 0 && at < t.len() && (t.byte(at) & 0xC0u8) == 0x80u8 { at -= 1 }; at }
+
+fn write_file(folder: str, input: str) -> (bool, str) needs { std.sys.Fs } {
+    let i = std.json.decode<WriteIn>(input) catch { e => return wrong("write", e) }
+    let path = inside(folder, i.path) ?? { return outside_of(folder, i.path) }
+    if is_dir(path) { return (false, "Path is a directory, not a file: ${i.path}") }
+    let was = std.sys.Fs.exists(path) ?? false
+    let n = path.rfind("/") ?? 0
+    if n > 0 { try { std.sys.Fs.make_dir_all(path[0..n].clone())? } catch { e => return (false, "${i.path} cannot be written: ${e}") } }
+    try { std.sys.Fs.write(path, std.bytes.of_str(i.content))? } catch { e => return (false, "${i.path} cannot be written: ${e}") }
+    (true, if was { "Wrote file successfully: ${i.path}" } else { "Created file successfully: ${i.path}" })
+}
+
+fn edit_file(folder: str, input: str) -> (bool, str) needs { std.sys.Fs } {
+    let i = std.json.decode<EditIn>(input) catch { e => return wrong("edit", e) }
+    let path = inside(folder, i.path) ?? { return outside_of(folder, i.path) }
+    if i.oldString == i.newString { return (false, "No changes to apply to ${i.path}: oldString and newString are identical.") }
+    if i.oldString == "" { return (false, "oldString must not be empty in ${i.path}. Use write to create or overwrite a file.") }
+    if !(std.sys.Fs.exists(path) ?? false) { return (false, "File not found: ${i.path}") }
+    if is_dir(path) { return (false, "Path is a directory, not a file: ${i.path}") }
+    let was = std.sys.Fs.read(path) ?? { return (false, "${i.path} cannot be read") }
+    let old = std.bytes.of_str(i.oldString)
+    let n = diff.edit_matches(was.view_of(), old.view_of()).spans.len()
+    let all = i.replaceAll ?? false
+    if n == 0 { return (false, "Could not find oldString in ${i.path}. It must match exactly, including whitespace and indentation.") }
+    if n > 1 && !all { return (false, "Found $n matches for oldString in ${i.path}, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.") }
+    let made = diff.edit_apply(was.view_of(), old.view_of(), std.bytes.of_str(i.newString).view_of(), all)
+    try { std.sys.Fs.write(path, made.view_of().to_vec())? } catch { e => return (false, "${i.path} cannot be written: ${e}") }
+    (true, "Edited ${i.path}: $n ${if n == 1 { "replacement" } else { "replacements" }}")
+}
+
+fn search_files(folder: str, input: str, limit: u64) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let i = std.json.decode<SearchIn>(input) catch { e => return wrong("search", e) }
+    let path = inside(folder, i.path ?? ".") ?? { return outside_of(folder, i.path ?? ".") }
+    let root = std.sys.Fs.resolve(folder) ?? { return outside_of(folder, ".") }
+    let under = if path == root { "." } else { ".${path[root.len()..path.len()]}" }
+    let c = std.sys.command("rg")
+    c.args = ["--no-heading", "--with-filename", "--line-number", "--color=never", "--max-columns=500", "--max-count=200", "--sort=path", "-e", i.pattern.clone(), "--", under.clone()]
+    c.cwd = root
+    c.timeout_ns = limit * 1_000_000
+    let out = std.sys.Process.run_status(c) catch { _ => {
+        c.program = "grep"
+        c.args = ["-rnIE", "--exclude-dir=.git", "-e", i.pattern.clone(), "--", under]
+        std.sys.Process.run_status(c) catch { e => return (false, "The search could not be run: ${e}") }
+    } }
+    match out.status {
+        .Code { code: 0 } => (true, out.stdout.clone())
+        .Code { code: 1 } => (true, "Nothing matches")
+        _ => (false, "The search failed: ${out.stderr}")
+    }
+}

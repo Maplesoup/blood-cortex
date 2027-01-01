@@ -1,0 +1,109 @@
+/// Asking a language model: what goes to it, and what its answer means. Blood's own `http.Client` does the asking, in a job.
+///
+/// One model is spoken to here, Anthropic's Messages API, as opencode does it (MIT, see `NOTICE.md`), and one that is only pretended, for tests.
+namespace cortex
+
+/// `Busy` is worth another try after `wait` milliseconds, or whenever for 0; `No` is not.
+@derive(bind.Pack, std.Eq, std.Show) pub enum Thought { Said { said: Said }, Busy { why: str, wait: u64 }, No { why: str } }
+/// `tools` are the ones it may use: none at its last step.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Ask { agent: u64, step: u64, settings: Settings, lines: Vec<Line>, tools: Vec<str> }
+
+/// The most that one answer may have, in tokens.
+const MOST_OUT: u64 = 16_000
+/// So many may wait for the model at a time on one machine. The others wait for their turn. Two releases have to fit side by side.
+const ASKING: u64 = 100
+
+/// Only to say which job is meant.
+const NOTHING: Ask = Ask { agent: 0, step: 0, settings: Settings {}, lines: [], tools: [] }
+
+@derive(cells.Jobs) pub shareable service Model { fn ask(a: Ask) -> Thought }
+/// Where the model is, and the key, which no actor and no file ever sees.
+pub struct Anthropic { at: str = "https://api.anthropic.com", key: str }
+pub layer Model.Live(to: Anthropic): Model needs { http.Client } {
+    fn ask(a: Ask) -> Thought {
+        if !a.settings.model.starts_with("claude") { return .No { why: "there is no model `${a.settings.model}`" } }
+        let ms: u64 = 890_000
+        let r = try {
+            http.ClientRequest.post("${to.at}/v1/messages").with_header("content-type", "application/json")?.with_header("anthropic-version", "2023-06-01")?.with_header("x-api-key", to.key)?
+                .with_bytes_body(std.bytes.of_str(anthropic_body(a))).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: ms, total_ms: ms, idle_ms: ms })
+        } catch { _ => return .No { why: "the key can not be sent: look into its file" } }
+        let p = http.Client.execute(r) catch { e => return .Busy { why: "the model cannot be reached: ${e.describe()}", wait: 0 } }
+        thought_in(p.status.to_u64(), std.text.from_utf8_lossy(p.bytes()), p.retry_after_secs() ?? 0)
+    }
+}
+
+fn js(s: str) -> str { std.json.encode<str>(s) }
+fn text_block(t: str) -> str { "{\"type\":\"text\",\"text\":${js(t)}}" }
+
+/// What is said by the same side in a row goes in one message, results first. The last block is marked, so that all before it need not be read, or paid
+/// in full, at the next step.
+pub fn anthropic_body(a: Ask) -> str {
+    let messages: Vec<(bool, Vec<str>)> = []
+    for l in a.lines {
+        let (user, blocks): (bool, Vec<str>) = match l {
+            .User { text } => (true, [text_block(if text.trim() == "" { "(nothing)" } else { text })])
+            .Results { all } => (true, ["{\"type\":\"tool_result\",\"tool_use_id\":${js(r.call)},\"is_error\":${r.failed},\"content\":${js(if r.text == "" { "(no output)" } else { r.text })}}" for r in all])
+            .Agent { said } => {
+                let b: Vec<str> = []
+                if said.text.trim() != "" { b.push(text_block(said.text)) }
+                for c in said.calls { b.push("{\"type\":\"tool_use\",\"id\":${js(c.id)},\"name\":${js(c.tool)},\"input\":${if is_object(c.input) { c.input } else { "{}" }}}") }
+                (false, b)
+            }
+        }
+        let n = messages.len()
+        if n > 0 && messages[n - 1].0 == user { for b in blocks { messages[n - 1].1.push(b.clone()) } } else { messages.push((user, blocks)) }
+    }
+    if a.tools.is_empty() { let n = messages.len(); if n > 0 && messages[n - 1].0 { messages[n - 1].1.push(text_block(LAST)) } }
+    let out = "{\"model\":${js(a.settings.model)},\"max_tokens\":$MOST_OUT"
+    if a.settings.system != "" { out.push(",\"system\":[{\"type\":\"text\",\"text\":${js(a.settings.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]") }
+    // Those that are used in what is sent have to be there, also when none may be used any more.
+    let tools = ""
+    for t in all_tools() { if !tools_of(a.settings).contains(t.name) { continue }; if tools != "" { tools.push(",") }; tools.push("{\"name\":${js(t.name)},\"description\":${js(t.about)},\"input_schema\":${t.input}}") }
+    if tools != "" { out.push(",\"tools\":[$tools]"); if a.tools.is_empty() { out.push(",\"tool_choice\":{\"type\":\"none\"}") } }
+    out.push(",\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"role\":\"${if messages[i].0 { "user" } else { "assistant" }}\",\"content\":[")
+        for k in 0..messages[i].1.len() {
+            let b = messages[i].1[k]
+            if k > 0 { out.push(",") }
+            if i + 1 == messages.len() && k + 1 == messages[i].1.len() { out.push(b[0..b.len() - 1]); out.push(",\"cache_control\":{\"type\":\"ephemeral\"}}") } else { out.push(b) }
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+fn is_object(s: str) -> bool { try { let c = std.json.Cursor.new(std.bytes.of_str(s).view_of()); c.kind()? == .Object } catch { _ => false } }
+
+/// `after`: for how many seconds it wants to be left alone.
+fn thought_in(status: u64, text: str, after: u64) -> Thought {
+    if status == 200 { return anthropic_said(text) }
+    let why = "the model answers with $status: ${error_in(text)}"
+    // Too many requests, or trouble over there. Anything else would be the same the next time.
+    if status == 429 || status == 408 || status == 409 || status >= 500 { .Busy { why, wait: after * 1_000 } } else { .No { why } }
+}
+fn error_in(t: str) -> str { let said = try { let c = std.json.Cursor.new(std.bytes.of_str(t).view_of()); c.field("error")?.str_or("message", "")? } catch { _ => "" }; if said != "" { said } else if t.len() > 300 { tail(t, 300) } else { t.clone() } }
+
+fn anthropic_said(t: str) -> Thought {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(t).view_of())
+        let s = Said {}
+        let all = c.field("content")?
+        while all.next_elem()? is .Some(b) {
+            match b.str_or("type", "")? {
+                "text" => s.text.push(b.str_or("text", "")?)
+                "tool_use" => s.calls.push(Call { id: b.field("id")?.as_str()?, tool: b.field("name")?.as_str()?, input: std.text.from_utf8_lossy(b.field("input")?.raw()?) })
+                _ => ()
+            }
+        }
+        s.finish = match c.str_or("stop_reason", "")? { "tool_use" => .Tools, "max_tokens" | "model_context_window_exceeded" => .Length, "refusal" => .Refused, _ => .Stop }
+        // Calls in an answer that was cut off may not be whole.
+        if s.finish != .Tools && s.finish != .Stop { s.calls = [] }
+        let u = c.field("usage")?
+        s.tokens_in = u.u64_or("input_tokens", 0)? + u.u64_or("cache_read_input_tokens", 0)? + u.u64_or("cache_creation_input_tokens", 0)?
+        s.tokens_out = u.u64_or("output_tokens", 0)?
+        if s.finish == .Refused { return .No { why: "the model refuses to go on" } }
+        .Said { said: s }
+    } catch { e => .Busy { why: "the model's answer makes no sense: ${e.format()}", wait: 0 } }
+}

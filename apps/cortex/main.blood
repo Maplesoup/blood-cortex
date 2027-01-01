@@ -1,0 +1,67 @@
+namespace cortexapp
+
+@derive(cells.Kinds) pub enum All { Agents(cortex.Agents.Msg), Works(cortex.Works.Msg), Board(cortex.Board.Msg), Parcels(cortex.Parcels.Msg), Records(helix.Records.Msg) }
+
+/// `cortex.json`, in the folder that a node or `main` is started in. `records`: the file with this machine's copy of what agents have been through, of which there are `copies` on
+/// different machines, 1 if that is not said. `key`: a file with nothing but the key.
+@derive(std.Json) pub struct Setup { name: Option<str>, records: Option<str>, copies: Option<u64>, folders: Vec<str>, also: Option<Vec<str>>, key: Option<str>, url: Option<str>, model: Option<str>, check: Option<str>, system: Option<str>, claude: Option<cortex.ClaudeCode>, elsewhere: Option<cortex.Lends> }
+fn setup() -> Result<Setup, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("cortex.json") ?? { return .Err("there is no `cortex.json` here") }
+    try { .Ok(std.json.decode<Setup>(text)?) } catch { e => .Err("cortex.json: ${e.format()}") }
+}
+
+pub fn run(seat: graft.Seat) needs { cells.Host } {
+    cells.system<All>(seat, 100_000u64, cells.Limits {}) { p =>
+        match setup() {
+            .Err(why) => { std.sys.Stdio.eprintln(why); std.sys.Clock.sleep(std.time.seconds(5)) }
+            .Ok(s) => {
+                let key = if s.key is .Some(f) { std.sys.Fs.read_text(f) ?? "" } else { "" }
+                let model = cortex.Anthropic { key: key.trim().clone() }
+                // A model somewhere near, or one that is pretended.
+                if s.url is .Some(u) { model.at = u.clone() }
+                // Machines that come and go by themselves are called what their system calls them.
+                let host = (std.sys.Fs.read_text("/etc/hostname") ?? "machine").trim().clone()
+                let name = s.name.clone() ?? host.clone()
+                let new = new_one(s)
+                let keeps = helix.Spec { file: s.records.clone() ?? "cortex.db", place: name.clone(), copies: s.copies ?? 1 }
+                scope {
+                    let d = fork { poke.serve(".cortex", { => cells.pool_over(p) }, { words => ordered(p, words, new) }) }
+                    cortex.beside(p, cortex.Machine { name, folders: s.folders.clone(), also: s.also.clone() ?? [], claude: s.claude, elsewhere: s.elsewhere }, keeps, model)
+                    std.tasks.Task.join_ok(move d)
+                }
+            }
+        }
+    }
+}
+
+/// What the commands below get.
+fn ordered(p: cells.Pool<All>, w: Vec<str>, new: cortex.Settings) -> poke.Said needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    let n = if w.len() > 1 { std.num.parse_u64(w[1].clone()) ?? 0 } else { 0u64 }
+    if w[0] == "say" && w.len() > 2 { return if cortex.tell(p, n, w[2], new) { poke.Said { text: "" } } else { poke.Said { ok: false, text: "it could not be saved\n" } } }
+    let .Some(s) = cortex.talk(p, n) else { return poke.Said { ok: w[0] != "rests", text: "nothing is known of agent $n\n" } }
+    if w[0] == "rests" { poke.Said { ok: cortex.rests(s), text: "" } } else { poke.Said { text: cortex.shown(s) } }
+}
+
+const USAGE: str = "cortex say NUMBER TEXT     tells an agent something, which starts it if there is none\ncortex show NUMBER         what it has been through\ncortex wait NUMBER         until it has done all that it was told\n"
+
+/// What somebody is like who is spoken to for the first time.
+fn new_one(s: Setup) -> cortex.Settings {
+    let x = cortex.Settings { folder: if s.folders.is_empty() { "" } else { s.folders[0].clone() } }
+    if s.model is .Some(m) { x.model = m.clone() }
+    if s.check is .Some(c) { x.check = c.clone() }
+    if s.system is .Some(t) { x.system = t.clone() }
+    x
+}
+
+/// Talks to agents by way of the machine in whose folder it is started: any will do.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
+    if args.len() > 0 && args[0] == "elsewhere" { return cortex.elsewhere([a.clone() for a in args[1..args.len()]]) }
+    if args.len() < 2 || (args[0] == "say" && args.len() < 3) { out(USAGE); return 1 }
+    if args[0] == "wait" { while !poke.ask(".cortex", ["rests", args[1].clone()], 60).ok { std.sys.Clock.sleep(std.time.millis(200)) }; return 0 }
+    let r = poke.ask(".cortex", args, 60)
+    if r.ok { out(r.text); return 0 }
+    std.sys.Stdio.eprintln(r.text.trim())
+    1
+}
+fn out(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(t) }

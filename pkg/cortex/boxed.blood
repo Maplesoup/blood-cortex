@@ -1,0 +1,126 @@
+/// A step of Claude Code in a sandbox: it works on what looks like the folder, and what it has changed comes to the folder once it has passed the check.
+/// If it does not pass, or somebody else has changed the same meanwhile, Claude Code is told, and has another go.
+namespace cortex
+
+const ROUNDS: u64 = 4
+
+/// `agent` has its sessions to itself, in `.agents/sessions`: these are what a sandbox leaves behind besides the changes.
+pub fn run_boxed<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, c: ClaudeCode, w: Piece, agent: u64, new: str, all: str, session: str, model: str, system: str, check: str) -> (bool, str)
+    needs { cells.Room, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } {
+    let here = std.sys.Fs.resolve(".") ?? { return (false, "there is no folder to work from") }
+    let (ask, own) = ("$here/.agents/ask/${w.work}", "$here/.agents/sessions/$agent")
+    try { std.sys.Fs.make_dir_all("$ask/elsewhere")?; std.sys.Fs.make_dir_all("$ask/bin")?; std.sys.Fs.make_dir_all(own)?; std.sys.Fs.write("$ask/said", [])? } catch { e => return (false, "what is said to Claude Code could not be written: $e") }
+    let name = "${box_prefix(c)}${w.work}"
+    let prompt = system.clone()
+    if cells.pool_ask(p, board(cells.machines(p)), Board.msg_has(ELSEWHERE.clone()), std.time.seconds(5)) is .Got(true) { prompt.push(if prompt == "" { TELL.clone() } else { "\n\n$TELL" }) }
+    let over: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let r = scope {
+        let t = fork { serve(p, name, w.folder, "$ask/elsewhere", over) }
+        let said: std.sync.Mutex<(bool, str)> = std.sync.Mutex.new((false, "the tool crashed"))
+        let _ = std.tasks.catch_trap { => let r = try { rounds(c, w, name, ask, own, new, all, session, model, prompt, if check == "" { "true" } else { check })? } catch { e => (false, "Claude Code: ${e.why}") }; said.with { mut s => s = r } }
+        over.with { mut o => o = true }
+        std.tasks.Task.join_ok(move t)
+        std.sync.Mutex.into_inner(move said)
+    }
+    let _ = std.sync.Mutex.into_inner(move over)
+    if (try capsule.find(name)) is .Ok(b) { let _ = try capsule.discard(b) }
+    // Taken away by `stop_claude`: this program ends, and another machine goes on.
+    let stopped = !(std.sys.Fs.exists("$ask/said") ?? false)
+    let _ = try std.sys.Fs.remove_tree(ask)
+    if stopped { (false, "interrupted: the machine stopped") } else { r }
+}
+fn box_prefix(c: ClaudeCode) -> str { "agent-${plain_name(c.machine ?? "")}-" }
+fn plain_name(n: str) -> str { let out = ""; for w in n.split("") { if w != "" && out.len() < 30 && "abcdefghijklmnopqrstuvwxyz0123456789".contains(w.lower()) { out.push(w) } }; out }
+/// Those that an earlier life of this machine has left.
+pub fn sweep(c: ClaudeCode) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { for b in capsule.all() ?? [] { if b.name.starts_with(box_prefix(c)) { let _ = try capsule.discard(b) } } }
+
+fn rounds(c: ClaudeCode, p: Piece, name: str, ask: str, own: str, new: str, all: str, session: str, model: str, system: str, check: str) -> (bool, str)
+    needs { capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
+    let (rules, exe) = rules_for(c, p, ask, own)?
+    let b = capsule.open(p.folder, name, rules)?
+    ready_for_elsewhere(b, "$ask/elsewhere")?
+    let (text, known) = (if session == "" { all.clone() } else { new.clone() }, session.clone())
+    let why = ""
+    for _ in 0..ROUNDS {
+        let r = step_in(b, c, exe, ask, own, text, known, model, system)?
+        // Another machine has that session.
+        if known != "" && !r.0 && r.1.contains("No conversation found") { known = ""; text = all.clone(); r = step_in(b, c, exe, ask, own, text, known, model, system)? }
+        if !r.0 || !(std.sys.Fs.exists("$ask/said") ?? false) { return r }
+        let a = std.json.decode<Answer>(r.1) catch { _ => return (false, "nonsense from Claude Code") }
+        known = a.session.clone()
+        let done = try capsule.apply(b, check, [])
+        match move done {
+            .Ok(x) => { a.text.push(changed(x)); return (true, std.json.encode<Answer>(a)) }
+            .Err(e) => {
+                why = e.why.clone()
+                match e.cause {
+                    .Check => text = "What you changed is not in the project yet, as it does not pass the check. Correct it, and answer again.\n\n$why"
+                    .Clash => {
+                        // On the folder as it is now, or it would never fit.
+                        let was = cut_short(capsule.shown(b, capsule.changes(b)?)?)
+                        capsule.discard(b)?
+                        b = capsule.open(p.folder, name, rules)?
+                        ready_for_elsewhere(b, "$ask/elsewhere")?
+                        text = "While you were at it, somebody else changed the same files. The project is now as they left it, without your changes. Look at what they did, do yours again so that both fit, and answer again.\n\n$why\n\nYour changes were:\n\n$was"
+                    }
+                    _ => fail e
+                }
+            }
+        }
+    }
+    let was = tail(capsule.shown(b, capsule.changes(b)?)?, 6_000)
+    (false, "Claude Code: its changes were not applied, after $ROUNDS tries. $why\n\nThey were:\n\n$was")
+}
+/// For people, and for whoever goes on elsewhere.
+fn changed(x: capsule.Applied) -> str {
+    if x.done.is_empty() { return "" }
+    let out = "\n\nChanged:"
+    for i in 0..x.done.len() { if i == 20 { out.push("\n  and ${x.done.len() - 20} more"); break }; out.push("\n  ${capsule.mark_of(x.done[i])} ${x.done[i].path}") }
+    out
+}
+
+fn rules_for(c: ClaudeCode, p: Piece, ask: str, own: str) -> (capsule.Rules, str) needs { std.sys.Fs } fails { capsule.Refused } {
+    let r = capsule.Rules { seconds: std.num.max(p.limit / 1_000, 1), read: [ask.clone()], write: [own.clone()], sites: ["api.anthropic.com"] }
+    if c.may is .Some(m) { allowed(mut r, m) }
+    elsewhere_in(mut r, ask, p.folder, c.leave ?? [])?
+    if c.token is .Some(t) { r.read.push(t.clone()) } else if capsule.setting("CLAUDE_CODE_OAUTH_TOKEN") is .Some(t) { r.env.push(("CLAUDE_CODE_OAUTH_TOKEN", t.clone())) }
+    // Where it is by its own name: what leads there is not in the sandbox.
+    let said = c.program ?? "claude"
+    let exe = if said.contains("/") { std.sys.Fs.resolve(said) ?? "" } else { on_path(said) }
+    if exe == "" { fail capsule.Refused { why: "`$said` is not there" } }
+    if !exe.starts_with("/usr/") && !exe.starts_with("/opt/") { r.read.push(exe[0..exe.rfind("/") ?? 0].clone()) }
+    (r, exe)
+}
+
+fn allowed(mut r: capsule.Rules, m: May) {
+    r.read.append_cloned(m.read ?? []); r.cache.append_cloned(m.cache ?? []); r.write.append_cloned(m.write ?? []); r.sites.append_cloned(m.sites ?? [])
+    r.memory = m.memory ?? 0; r.processes = m.processes ?? 0; r.space = m.space ?? 0; r.in_memory = m.in_memory ?? false
+    for e in m.env ?? [] { if (try e.find("=")) is .Ok(i) { r.env.push((e[0..i].clone(), e[i + 1..e.len()].clone())) } }
+}
+/// Where a command of that name really is, or "".
+fn on_path(name: str) -> str needs { std.sys.Fs } { for d in (capsule.setting("PATH") ?? "").split(":") { if d != "" && (std.sys.Fs.exists("$d/$name") ?? false) { return std.sys.Fs.resolve("$d/$name") ?? "" } }; "" }
+
+fn step_in(b: capsule.Box, c: ClaudeCode, exe: str, ask: str, own: str, text: str, session: str, model: str, system: str) -> (bool, str)
+    needs { capsule.Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
+    // In place, as whoever takes it away wants this to end.
+    if !(std.sys.Fs.exists("$ask/said") ?? false) { return (false, "interrupted: the machine stopped") }
+    try { std.sys.Fs.write("$ask/said", std.bytes.of_str(text).view_of().to_vec())? } catch { e => fail capsule.Refused { why: "what is said to it could not be written: $e" } }
+    let line = "${quoted(exe)} -p --output-format json"
+    if session != "" { line.push(" --resume ${quoted(session)}") }
+    if model != "" { line.push(" --model ${quoted(model)}") }
+    if system != "" { line.push(" --append-system-prompt ${quoted(system)}") }
+    // It may do all here: that is what the sandbox is for.
+    for a in c.args ?? ["--dangerously-skip-permissions"] { line.push(" ${quoted(a)}") }
+    let r = capsule.run(b, "${before(c)}export CLAUDE_CONFIG_DIR=${quoted(own)} IS_SANDBOX=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+$line < ${quoted(ask)}/said > /tmp/.said 2> /tmp/.err &
+C=$$!
+while kill -0 $$C 2>/dev/null; do [ -e ${quoted(ask)}/said ] || exit 1; sleep 0.2; done
+wait $$C; E=$$?
+if [ -s /tmp/.said ]; then cat /tmp/.said; else cat /tmp/.err; fi
+exit $$E")?
+    if r.timed_out { return (false, "interrupted: it took longer than ${b.rules.seconds / 60} minutes") }
+    let (ok, said) = claude_answer(r.text, r.text)
+    // What it could not reach may be why.
+    if !ok && !r.blocked.is_empty() { return (false, "$said (blocked by the sandbox: ${listed(r.blocked)}. `sites` in `may` allows more)") }
+    (ok, said)
+}

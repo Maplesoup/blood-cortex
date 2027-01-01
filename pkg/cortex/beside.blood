@@ -1,0 +1,121 @@
+/// All that agents need beside their actors. A whole program of agents:
+///
+///     @derive(cells.Kinds) pub enum All { Agents(cortex.Agents.Msg), Works(cortex.Works.Msg), Board(cortex.Board.Msg), Parcels(cortex.Parcels.Msg), Records(helix.Records.Msg) }
+///
+///     pub fn run(seat: graft.Seat) needs { cells.Host } {
+///         cells.system<All>(seat, 100_000u64, cells.Limits {}) { p =>
+///             cortex.beside(p, cortex.Machine { name: "north", folders: ["/work/app"] }, helix.Spec { file: "cortex.db" }, cortex.Anthropic { key })
+///         }
+///     }
+///
+/// Something is said to agent 7 with `cortex.tell(p, 7, text, cortex.Settings { folder: "/work/app" })`, wherever that comes from.
+namespace cortex
+
+
+/// Sees to the requests of agents to their models, keeps what they have been through together with the other machines, as `keeps` says, and wakes those that live here and have
+/// not finished. Lends machine `m` to them, too. Until the pool is over.
+pub fn beside<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine, keeps: helix.Spec, model: Anthropic)
+    needs { cells.Room, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Unix } {
+    let line = helix.line()
+    let bell: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let _ = cells.pool_start_as(p, 1, Board.msg_start())
+    scope {
+        let k = fork { helix.beside(p, keeps) }
+        let l = fork { helix.line_run(p, line) }
+        with_records(p, m, line, bell, model)
+        std.tasks.Task.join_ok(move l)
+        std.tasks.Task.join_ok(move k)
+    }
+    helix.line_drop(move line)
+    std.sync.Channel.release<u64>(move bell)
+}
+fn with_records<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine, line: helix.Line, bell: std.sync.Channel<u64>, model: Anthropic)
+    needs { cells.Room, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Unix } {
+    let place: u64 = 0
+    for b in std.sys.Random.bytes(8) ?? [] { place = (place << 8) | b.to_u64() }
+    provide { helix.Quorum.On(line) } { provide { Store.Records(bell), capsule.Bubblewrap } {
+        scope {
+            let w = fork { thinking(p, model) }
+            let j = fork { provide { Outside.Live(place) } { cells.job_run(p, 16) { job => Outside.perform(job) } } }
+            let k = fork { keeper(p, bell) }
+            lend(p, m)
+            std.tasks.Task.join_ok(move w)
+            std.tasks.Task.join_ok(move j)
+            std.tasks.Task.join_ok(move k)
+        }
+    } }
+}
+
+/// Has the model asked. With what encrypts Blood's own, as in the rest of it.
+fn thinking<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, model: Anthropic) needs { cells.Room, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    let near = model.at.starts_with("http://")
+    provide { tls.Unaudited, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: near, allow_private_ips: near, max_idle_per_host: 64 }) } {
+        provide { Model.Live(model) } { cells.job_run_for(p, ASKING, Model.job_ask(NOTHING)) { job => Model.perform(job) } }
+    }
+}
+/// Wakes the agents that have something to do, every two seconds: whatever they waited for may have gone away with a machine. One that somebody rings the `bell` for is
+/// woken at once. An agent whose machine is gone lives on another from then on, and one that never lived anywhere here.
+fn keeper<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, bell: std.sync.Channel<u64>) needs { Store, std.sys.Clock } {
+    // Since when a machine has not been there.
+    let gone: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    while !cells.pool_over(p) {
+        let rung: Vec<u64> = []
+        if bell.recv_timeout(100_000_000u64) is .Ok(a) { rung.push(a); while bell.try_recv() is .Ok(b) { if !rung.contains(b) { rung.push(b) } } }
+        let now = now_ms()
+        let all = now >= next
+        if !all && rung.is_empty() { continue }
+        if all { next = now + 2_000 }
+        let here = cells.machine(p)
+        let there = cells.machines(p)
+        for (m, _) in gone.entries() { if there.contains(m) { let _ = gone.remove(m) } }
+        for (a, names) in Store.busy() {
+            if !all && !rung.contains(a) { continue }
+            let .Some((home, moves)) = Store.home(a) else { continue }
+            if home != 0 && home != here {
+                if there.contains(home) { if !all { cells.pool_send(p, Agents.at(home, a), Agents.msg_wake(now, names)) }; continue }
+                let since = gone.lookup(home) ?? now
+                gone.insert(home, since)
+                if now - since < AWAY { continue }
+            }
+            // Of several that try only one gets it.
+            if home != here && !Store.move_to(a, here, moves) { continue }
+            cells.pool_send(p, cells.pool_start_as(p, a, Agents.msg_start()), Agents.msg_wake(now, names))
+        }
+    }
+}
+/// How long a machine may be away before its agents live elsewhere.
+const AWAY: u64 = 3_000
+
+/// Says something to an agent, which starts it if there is none yet: `new` is what it is like then. For whatever is not an actor, such as an API or a clock. `true`: it is saved, and
+/// will be heard. `false`: nobody can tell.
+pub fn tell<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64, text: str, new: Settings) -> bool needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    if agent == 0 || agent >= 1u64 << 40 { return false }
+    let i = Input { key: "said at ${std.sys.Clock.wall().ns}", text: text.clone(), steer: true, settings: .Some(new.clone()) }
+    cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_tell(agent, i), std.time.seconds(15)) is .Got(true)
+}
+/// All that an agent has been through, see [[shown]] and [[rests]]. `.None`: it can not be told.
+pub fn talk<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64) -> Option<Saved> needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    if cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_talk(agent), std.time.seconds(15)) is .Got(s) { s.clone() } else { .None }
+}
+fn talk_of(s: Saved) -> Talk { let t = Talk {}; for b in s.log { for e in b { t.take(e) } }; for i in s.inputs { let _ = t.hear(i) }; t }
+/// Whether it has done all that it was told.
+pub fn rests(s: Saved) -> bool { let t = talk_of(s); !t.on && t.waiting.is_empty() }
+
+/// The whole talk, for people to read.
+pub fn shown(s: Saved) -> str {
+    let t = talk_of(s)
+    let (last, end) = ("", "")
+    for b in s.log { for e in b { if e is .Said { said } { last = if said.finish == .Spent { said.text.clone() } else { "" } }; if e is .Over { why } { end = why.clone() } } }
+    let out = ""
+    for l in t.lines {
+        match l {
+            .User { text } => out.push("> $text\n")
+            .Agent { said } => { if said.text != "" { out.push("${said.text}\n") }; for c in said.calls { out.push("  * ${c.tool} ${c.input}\n") } }
+            .Results { all } => for r in all { out.push("  ${if r.failed { "!" } else { "=" }} ${if r.text.len() > 400 { "${r.text[0..cut_at(r.text, 400)]}.." } else { r.text.clone() }}\n") }
+        }
+    }
+    if t.on && last != "" { out.push("(it could not go on, and tries again: $last)\n") }
+    out.push(if t.on { "(at work, step ${t.steps})\n" } else if !t.waiting.is_empty() { "(${t.waiting.len()} still to be heard)\n" } else { "${if end != "" { "(it did not finish: $end)\n" } else { "" }}(at rest)\n" })
+    out
+}

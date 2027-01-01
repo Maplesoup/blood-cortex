@@ -1,0 +1,80 @@
+/// The tools an agent has, and what becomes of a call. What they are called and say of themselves follows opencode (MIT, see `NOTICE.md`).
+namespace cortex
+
+pub struct Tool { name: str, about: str, input: str }
+
+/// Any of these if `Settings.tools` is empty, or else those that it names.
+pub fn all_tools() -> Vec<Tool> {
+    [
+        Tool { name: "read", about: "Reads a file, or lists a folder. Lines are numbered. At most 2000 lines at a time: use `offset` and `limit` for more.", input: r#"{"type":"object","properties":{"path":{"type":"string","description":"File or folder to read"},"offset":{"type":"integer","description":"The line to begin with, from 1"},"limit":{"type":"integer","description":"How many lines at most"}},"required":["path"]}"# }
+        Tool { name: "write", about: "Writes a file, overwriting if one exists. Missing folders are created. For partial changes, use the edit tool instead.", input: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write to"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"]}"# }
+        Tool { name: "edit", about: "Replaces text in a file. `oldString` must be found exactly once, unless `replaceAll` is true: include enough around it to make it unique.", input: r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"oldString":{"type":"string","description":"Exact text to find and replace"},"newString":{"type":"string","description":"Text to replace oldString with (must differ from oldString)"},"replaceAll":{"type":"boolean","description":"Whether to replace every occurrence of oldString"}},"required":["path","oldString","newString"]}"# }
+        Tool { name: "search", about: "Searches file contents with a regular expression, and answers with file, line number and line.", input: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression"},"path":{"type":"string","description":"File or folder to search. Defaults to the working folder"}},"required":["pattern"]}"# }
+        Tool { name: "shell", about: "Runs a shell command in the working folder, and answers with its output and exit code.", input: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"seconds":{"type":"integer","description":"When to give up: 120 unless you say so, 3600 at most"}},"required":["command"]}"# }
+        Tool { name: "spread", about: "Runs one shell command for each of many items, on all machines at once, and reports how many succeeded and how the others failed. Use it for test files, builds, conversions or anything else that falls into parts that do not depend on each other. `{item}` in the command stands for the item.", input: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command with {item} in it"},"items":{"type":"array","items":{"type":"string"},"description":"One run for each"},"needs":{"type":"array","items":{"type":"string"},"description":"What a machine has to offer for it, such as browser"},"seconds":{"type":"integer","description":"When to give up on one item: 600 unless you say so"},"repeat":{"type":"boolean","description":"Whether it does no harm to run an item twice, when a machine goes away in the middle. True for tests, false for anything that is sent or published"}},"required":["command","items","repeat"]}"# }
+        Tool { name: "helper", about: "Starts another agent on a task of its own, in the same folder, and answers with what it says in the end. It knows nothing but the task: say all that matters. Several can be at work at once.", input: r#"{"type":"object","properties":{"task":{"type":"string","description":"What it is to do, and what it is to answer with"}},"required":["task"]}"# }
+        Tool { name: "tell", about: "Tells another agent something, by its number. It hears it at its next step. There is no answer, but it may tell you something in turn.", input: r#"{"type":"object","properties":{"agent":{"type":"integer","description":"The number of the agent"},"text":{"type":"string"}},"required":["agent","text"]}"# }
+    ]
+}
+pub fn tools_of(s: Settings) -> Vec<str> { [t.name.clone() for t in all_tools() if s.tools.is_empty() || s.tools.contains(t.name)] }
+
+@derive(std.Json) struct ShellIn { command: str, seconds: Option<u64> }
+@derive(std.Json) struct SpreadIn { command: str, items: Vec<str>, needs: Option<Vec<str>>, seconds: Option<u64>, repeat: bool }
+@derive(std.Json) struct HelperIn { task: str }
+@derive(std.Json) struct TellIn { agent: u64, text: str }
+
+@derive(std.Eq, std.Show) pub enum Handed { Order { order: Order }, Tell { to: u64, text: str }, Helper { text: str, settings: Settings }, Bad { why: str } }
+
+fn bad_input(c: Call, e: std.json.Bad) -> Handed { .Bad { why: "Invalid tool arguments: ${e.format()}. Received: ${c.input}" } }
+
+/// What is to be done about call `c`.
+pub fn order_for(c: Call, s: Settings, me: u64) -> Handed {
+    if !tools_of(s).contains(c.tool) { return .Bad { why: "There is no tool `${c.tool}`. You have: ${listed(tools_of(s))}" } }
+    let here: Vec<str> = ["folder:${s.folder}", "files"]
+    let there: Vec<str> = ["folder:${s.folder}", "shell"]
+    let single: Vec<str> = [""]
+    let one = Order { agent: me, call: c.id.clone(), what: .File { tool: c.tool.clone(), input: c.input.clone() }, items: single, folder: s.folder.clone(), needs: here }
+    match c.tool {
+        "read" | "search" => { one.repeat = true; .Order { order: one } }
+        // A machine that is only thought to be gone might write over what was changed since.
+        "write" | "edit" => .Order { order: one }
+        "shell" => {
+            let i = std.json.decode<ShellIn>(c.input) catch { e => return bad_input(c, e) }
+            one.what = .Shell { command: i.command.clone() }
+            one.needs = there
+            one.limit = std.num.min(i.seconds ?? 120, 3_600) * 1_000
+            .Order { order: one }
+        }
+        "spread" => {
+            let i = std.json.decode<SpreadIn>(c.input) catch { e => return bad_input(c, e) }
+            if i.items.is_empty() || i.items.len() > 10_000 { return .Bad { why: "`items` has to have 1 to 10000 items" } }
+            if !i.command.contains("{item}") { return .Bad { why: "`command` has no `{item}` in it, so it would do the same for each" } }
+            let needs = there
+            for n in i.needs ?? [] { needs.push(n.clone()) }
+            .Order { order: Order { agent: me, call: c.id.clone(), what: .Shell { command: i.command.clone() }, items: i.items.clone(), folder: s.folder.clone(), needs, limit: std.num.min(i.seconds ?? 600, 3_600) * 1_000, repeat: i.repeat, single: false } }
+        }
+        "helper" => {
+            let i = std.json.decode<HelperIn>(c.input) catch { e => return bad_input(c, e) }
+            // A helper has none of its own, or there would be no end to it.
+            .Helper { text: i.task.clone(), settings: Settings { tools: [t.clone() for t in tools_of(s) if t != "helper"], ..s.clone() } }
+        }
+        "tell" => {
+            let i = std.json.decode<TellIn>(c.input) catch { e => return bad_input(c, e) }
+            if i.agent == me || i.agent == 0 { return .Bad { why: "that is no other agent" } }
+            .Tell { to: i.agent, text: i.text.clone() }
+        }
+        _ => .Bad { why: "There is no tool `${c.tool}`" }
+    }
+}
+
+/// opencode's limits for what a tool may answer.
+pub const MOST_LINES: u64 = 2_000
+pub const MOST_BYTES: u64 = 51_200
+pub fn cut_short(t: str) -> str {
+    let at: u64 = 0
+    let lines: u64 = 0
+    while at < t.len() && at < MOST_BYTES { if t.byte(at) == 10u8 { lines += 1; if lines >= MOST_LINES { break } }; at += 1 }
+    if at >= t.len() { return t.clone() }
+    while at > 0 && (t.byte(at) & 0xC0u8) == 0x80u8 { at -= 1 }
+    "${t[0..at]}\n\n(cut short here: ${t.len() - at} of ${t.len()} bytes are missing. Ask for less at a time)"
+}

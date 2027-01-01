@@ -1,0 +1,224 @@
+/// An agent as an actor, on the machine that [[Store]] says it lives on. It never waits: the model, its tools and its files are asked, and what comes of it is a message like any other, so
+/// that it can be spoken to at any time.
+///
+/// Everything is saved before it is acted on. One that crashed, or whose node went away, reads what it saved and goes on; whatever it had asked for is
+/// asked for again in a way that does no harm when it was under way already. `wake` is what makes sure of that: `keeper` sends it to every agent that has not finished.
+namespace cortex
+
+/// `known`: whether `talk` is what was saved. All after `next` is about what is under way, and only as good as this life of it.
+@derive(bind.Pack) pub struct Mind {
+    talk: Talk = Talk {}, known: bool = false, seq: u64 = 0
+    /// Events on their way to be saved, and those that come after them.
+    saving: Vec<Event> = [], next: Vec<Event> = []
+    reading: bool = false
+    /// The step that the model has been asked for, how often, and in which program: see `Outside.here`.
+    asked: u64 = 0, tries: u64 = 0, place: u64 = 0
+    /// Calls that have been handed out, and those of them that nobody had before.
+    sent: Vec<str> = [], fresh: Vec<str> = []
+    /// Who sees to each call, as long as this life of it lasts.
+    works: Map<str, cells.Id<Work>> = Map.new()
+    /// An answer of the model that came before what was saved had been read.
+    early: Option<(u64, Said)> = .None
+    settled: Vec<str> = []
+    /// The time at the last `wake`, and at what is under way.
+    now: u64 = 0, since: u64 = 0
+}
+
+const SAVE: std.time.Duration = std.time.seconds(10)
+/// How long a request to the model may take, and how often it is tried when the model is busy.
+const THINK: std.time.Duration = std.time.seconds(900)
+const MODEL_TRIES: u64 = 8
+
+@derive(cells.Actor)
+pub service Agents {
+    fn start(_me: cells.Id<Mind>) -> Mind { Mind {} }
+
+    /// Says something to it, and answers whether it is sure to hear of it.
+    fn say(_s: Mind, i: Input, mut ctx: cells.Context<Mind>) -> cells.Later<bool> { ctx.run(Outside.job_put(ctx.me.number, i), SAVE, Agents.then_kept(i)) }
+    fn kept(mut s: Mind, reply: cells.Reply<bool>, i: Input, mut ctx: cells.Context<Mind>) -> bool {
+        if !(reply is .Got(true)) { return false }
+        if s.known {
+            let _ = s.talk.hear(i)
+        }
+        go(mut s, mut ctx)
+        true
+    }
+    /// Stops what it is doing. It hears what is said to it after that.
+    fn stop(mut s: Mind, mut ctx: cells.Context<Mind>) { if s.known && s.talk.on { s.next.push(.Over { why: "the user stopped it" }); go(mut s, mut ctx) } }
+
+    /// `names`: of all that it has been told and not dealt with. Whoever has put something there and told nobody else is heard this way.
+    fn wake(mut s: Mind, now: u64, names: Vec<str>, mut ctx: cells.Context<Mind>) {
+        s.now = std.num.max(s.now, now)
+        // What was under way on a node that has gone will never be heard of.
+        if (s.reading || !s.saving.is_empty()) && s.since != 0 && s.now > s.since + 15_000 { forget(mut s) }
+        if s.known && s.talk.asking && s.asked == s.talk.steps && !is_claude_code(s.talk.settings) { ctx.run(Outside.job_here(), SAVE, Agents.then_placed(s.asked)) }
+        s.sent = []
+        if s.known {
+            let heard: Vec<str> = [key_name(k) for (k, _) in s.talk.heard.entries()]
+            if names.any({ n => !heard.contains(n) }) { ctx.run(Outside.job_read(ctx.me.number), SAVE, Agents.then_more()) }
+        }
+        go(mut s, mut ctx)
+    }
+    fn more(mut s: Mind, reply: cells.Reply<Option<Saved>>, mut ctx: cells.Context<Mind>) {
+        let .Got(.Some(x)) = reply else { return }
+        if s.known { for i in x.inputs { let _ = s.talk.hear(i) }; go(mut s, mut ctx) }
+    }
+    fn seen(mut s: Mind, reply: cells.Reply<Option<Saved>>, mut ctx: cells.Context<Mind>) {
+        if s.known || !s.reading { return }
+        s.reading = false
+        let .Got(.Some(x)) = reply else { ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        s.talk = Talk {}
+        for batch in x.log { for e in batch { s.talk.take(e) } }
+        for i in x.inputs { let _ = s.talk.hear(i) }
+        s.seq = x.log.len(); s.known = true; s.asked = 0; s.sent = []; s.fresh = []
+        if s.early is .Some(e) { if s.talk.asking && s.talk.steps == e.0 { s.asked = e.0; s.next.push(.Said { said: e.1.clone() }) } }
+        s.early = .None
+        go(mut s, mut ctx)
+    }
+    fn poke(mut s: Mind, mut ctx: cells.Context<Mind>) { go(mut s, mut ctx) }
+
+    fn saved(mut s: Mind, reply: cells.Reply<Wrote>, seq: u64, mut ctx: cells.Context<Mind>) {
+        if !s.known || s.saving.is_empty() || seq != s.seq { return }
+        match reply {
+            .Got(.Ok) => ()
+            // An entry of an earlier life got there after all, or it lives on another machine by now. The next `wake` tells: only its own machine sends any.
+            .Got(.Other) => { forget(mut s); return }
+            .Got(.No) | .TooLate | .Down => { ctx.after(std.time.seconds(1), Agents.msg_save_again(seq)); return }
+        }
+        let events = std.mem.take(mut s.saving)
+        s.seq += 1
+        for e in events {
+            s.talk.take(e)
+            if e is .Began { calls } { s.fresh = calls.clone() }
+            if e is .Step { .. } { s.fresh = [think_call(s.talk.steps)] }
+        }
+        go(mut s, mut ctx)
+    }
+    fn save_again(mut s: Mind, seq: u64, mut ctx: cells.Context<Mind>) { if s.known && seq == s.seq && !s.saving.is_empty() { save(s, mut ctx) } }
+
+    /// Asks the model for step `step` unless it has been asked from this program: then the answer, or that there is none, is still to come.
+    fn placed(mut s: Mind, reply: cells.Reply<u64>, step: u64, mut ctx: cells.Context<Mind>) {
+        if !s.known || !s.talk.asking || s.talk.steps != step || said_already(s) { return }
+        let .Got(here) = reply else { ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        if s.asked == step && s.place == here { return }
+        s.asked = step; s.place = here; s.tries = 0
+        think(s, mut ctx)
+    }
+    /// The model has answered.
+    fn replied(mut s: Mind, reply: cells.Reply<Thought>, step: u64, mut ctx: cells.Context<Mind>) {
+        let t: Thought = match reply { .Got(x) => x.clone(), .TooLate => .Busy { why: "the model did not answer in time", wait: 0 }, .Down => .Busy { why: "the request to the model crashed", wait: 0 } }
+        if !s.known { if t is .Said { said } { s.early = .Some((step, said.clone())) }; go(mut s, mut ctx); return }
+        // Of two answers the first counts, wherever it was asked for.
+        if !s.talk.asking || s.talk.steps != step || said_already(s) { return }
+        match t {
+            .Said { said } => { s.next.push(.Said { said: said.clone() }); go(mut s, mut ctx) }
+            .No { why } => { s.next.push(.Over { why: why.clone() }); go(mut s, mut ctx) }
+            .Busy { why, wait } => {
+                if s.asked != step { return }
+                s.tries += 1
+                if s.tries >= MODEL_TRIES { s.next.push(.Over { why: "$why, $MODEL_TRIES times" }); go(mut s, mut ctx); return }
+                // 2 seconds, then 4, up to 30, or what the model asked for.
+                let pause = if wait > 0 { std.num.min(wait, 300_000) } else { std.num.min(1_000u64 << s.tries, 30_000) }
+                ctx.after(std.time.millis(pause.to_i64()), Agents.msg_think_again(step))
+            }
+        }
+    }
+    fn think_again(s: Mind, step: u64, mut ctx: cells.Context<Mind>) { if s.known && s.talk.asking && s.talk.steps == step && s.asked == step && !said_already(s) { think(s, mut ctx) } }
+
+
+    /// Call `call` has ended. Answers `true` once that is saved: until then whoever says so has to keep it.
+    fn ended(mut s: Mind, call: str, text: str, failed: bool, mut ctx: cells.Context<Mind>) -> bool {
+        if !s.known { go(mut s, mut ctx); return false }
+        if s.talk.asking && call == think_call(s.talk.steps) && is_claude_code(s.talk.settings) {
+            if !said_already(s) { s.next.push(match claude_said(text, failed) { .Said { said } => .Said { said: said.clone() }, .No { why } | .Busy { why, .. } => .Over { why: why.clone() } }); go(mut s, mut ctx) }
+            return false
+        }
+        let open = false
+        for o in s.talk.open { if o.call.id == call && o.result is .None { open = true } }
+        if !open { let _ = s.works.remove(call); return true }
+        end_call(mut s, call, text, failed)
+        go(mut s, mut ctx)
+        false
+    }
+    fn handed(mut s: Mind, reply: cells.Reply<bool>, call: str, mut ctx: cells.Context<Mind>) { if reply is .Got(true) { return }; s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()) }
+    /// Another agent has been told to do this, or has done it.
+    fn helped(mut s: Mind, reply: cells.Reply<Option<str>>, call: str, mut ctx: cells.Context<Mind>) {
+        let .Got(end) = reply else { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        if end is .Some(text) { if s.known { end_call(mut s, call, text, false); go(mut s, mut ctx) } }
+    }
+    /// Another agent will hear what this one told it.
+    fn told(mut s: Mind, reply: cells.Reply<bool>, call: str, mut ctx: cells.Context<Mind>) {
+        if !(reply is .Got(true)) { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        if s.known { end_call(mut s, call, "It has been told.", false); go(mut s, mut ctx) }
+    }
+    fn settled(mut s: Mind, reply: cells.Reply<bool>, keys: Vec<str>) { if reply is .Got(true) { for k in keys { if !s.settled.contains(k) { s.settled.push(k.clone()) } } } }
+
+    /// What it has been through, or nothing if it has yet to read that.
+    fn look(s: Mind) -> Option<Talk> { if s.known { .Some(s.talk.clone()) } else { .None } }
+}
+
+fn forget(mut s: Mind) { s.known = false; s.reading = false; s.saving = []; s.next = []; s.asked = 0; s.sent = []; s.fresh = []; s.since = 0 }
+/// Whether the answer to the model's step is waiting to be saved, or its end.
+fn said_already(s: Mind) -> bool { for v in [s.saving.clone(), s.next.clone()] { for e in v { if e is .Said { .. } { return true }; if e is .Over { .. } { return true } } }; false }
+fn end_call(mut s: Mind, call: str, text: str, failed: bool) {
+    for v in [s.saving.clone(), s.next.clone()] { for e in v { if e is .Ended { call: c, .. } { if c == call { return } } } }
+    s.next.push(.Ended { call: call.clone(), text: cut_short(text), failed })
+}
+fn save(s: Mind, mut ctx: cells.Context<Mind>) { ctx.run(Outside.job_append(ctx.me.number, s.seq, s.saving.clone()), SAVE, Agents.then_saved(s.seq)) }
+fn think(s: Mind, mut ctx: cells.Context<Mind>) {
+    let ask = Ask { agent: ctx.me.number, step: s.talk.steps, settings: s.talk.settings.clone(), lines: s.talk.lines.clone(), tools: if s.talk.last_step() { [] } else { tools_of(s.talk.settings) } }
+    ctx.run(Model.job_ask(ask), THINK, Agents.then_replied(s.talk.steps))
+}
+
+/// Does what is to be done next, as far as it can be done without waiting.
+fn go(mut s: Mind, mut ctx: cells.Context<Mind>) {
+    if !s.known { if !s.reading { s.reading = true; s.since = s.now; ctx.run(Outside.job_read(ctx.me.number), SAVE, Agents.then_seen()) }; return }
+    if !s.saving.is_empty() { return }
+    if s.next.is_empty() {
+        match s.talk.next() {
+            .Save { events } => s.next = events.clone()
+            .Ask => {
+                if is_claude_code(s.talk.settings) {
+                    let c = think_call(s.talk.steps)
+                    if s.sent.contains(c) { return }
+                    s.sent = [c.clone()]
+                    ctx.ask(work_for(mut s, c, mut ctx), Works.msg_begin(order_for_claude(s.talk, ctx.me.number), !s.fresh.contains(c)), std.time.seconds(20), Agents.then_handed(c.clone()))
+                    s.fresh = []
+                    return
+                }
+                if s.asked == s.talk.steps { return }
+                ctx.run(Outside.job_here(), SAVE, Agents.then_placed(s.talk.steps))
+            }
+            .Run { calls } => for c in calls { if !s.sent.contains(c.id) { s.sent.push(c.id.clone()); hand_out(mut s, c, mut ctx) } }
+            .Rest => {
+                let ended: Vec<(str, str)> = []
+                for (k, end) in s.talk.heard.entries() { if !s.settled.contains(k) { ended.push((k.clone(), end.clone())) } }
+                if !ended.is_empty() { let keys: Vec<str> = [k.clone() for (k, _) in ended]; ctx.run(Outside.job_settle(ctx.me.number, ended), SAVE, Agents.then_settled(keys)) }
+            }
+        }
+    }
+    if s.next.is_empty() { return }
+    s.saving = std.mem.take(mut s.next)
+    s.since = s.now
+    save(s, mut ctx)
+}
+
+/// The one that sees to this call. If this agent crashes that goes with it, and the next one finds what has been done meanwhile under the same number.
+fn work_for(mut s: Mind, call: str, mut ctx: cells.Context<Mind>) -> cells.Id<Work> {
+    if s.works.lookup(call) is .Some(w) { return w }
+    let w = ctx.start(Works.msg_start(number_for(ctx.me.number, call)))
+    s.works.insert(call.clone(), w)
+    w
+}
+fn hand_out(mut s: Mind, c: Call, mut ctx: cells.Context<Mind>) {
+    let me = ctx.me.number
+    match order_for(c, s.talk.settings, me) {
+        .Order { order } => ctx.ask(work_for(mut s, c.id, mut ctx), Works.msg_begin(order, !s.fresh.contains(c.id)), std.time.seconds(20), Agents.then_handed(c.id.clone()))
+        .Tell { to, text } => ctx.run(Outside.job_put(to, Input { key: "$me/${c.id}", text: "Agent $me says: $text", steer: true }), SAVE, Agents.then_told(c.id.clone()))
+        .Helper { text, settings } => ctx.run(Outside.job_help(number_for(me, c.id), Input { key: "$me/${c.id}", text, back: me, call: c.id.clone(), settings: .Some(settings) }), SAVE, Agents.then_helped(c.id.clone()))
+        .Bad { why } => { end_call(mut s, c.id, why, true) }
+    }
+    s.fresh.retain { f => f != c.id }
+}
+/// The same for the same call, however often it is worked out.
+pub fn number_for(agent: u64, call: str) -> u64 { let h = std.hash.blake3(std.bytes.of_str("$agent/$call")); let n: u64 = 0; for i in 0u64..5u64 { n = (n << 8) | h[i].to_u64() }; n }

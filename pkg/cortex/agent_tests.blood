@@ -1,0 +1,136 @@
+/// Agents, works and the board together, with a pretend model and pretend machines, through crashes, lost jobs and machines that go away.
+namespace cortex
+
+@derive(cells.Kinds) pub enum Team { Agents(Agents.Msg), Works(Works.Msg), Board(Board.Msg), Phones(Phones.Msg) }
+
+/// Tells an order that a piece is done, as a pretended machine can not wait for the answer.
+@derive(bind.Pack) pub struct Phone { got: bool = false }
+@derive(cells.Actor)
+pub service Phones {
+    fn start(_me: cells.Id<Phone>) -> Phone { Phone {} }
+    fn call(s: Phone, by: cells.Id<Work>, work: u64, item: u64, text: str, mut ctx: cells.Context<Phone>) { if !s.got { ctx.ask(by, Works.msg_done(item, true, text.clone()), std.time.seconds(5), Phones.then_told(work, item, text.clone())) } }
+    /// If its order is gone, whoever has it next finds what is saved.
+    fn told(mut s: Phone, reply: cells.Reply<bool>, work: u64, item: u64, text: str, mut ctx: cells.Context<Phone>) { if reply is .Got(true) { s.got = true } else { ctx.run(Outside.job_keep(work, item, true, text.clone()), std.time.seconds(5), Phones.then_kept()) } }
+    fn kept(mut s: Phone, reply: cells.Reply<bool>) { if reply is .Got(true) { s.got = true } }
+    fn got(s: Phone) -> bool { s.got }
+}
+
+layer Model.Pretend(busy: u64): Model { fn ask(a: Ask) -> Thought { pretended(a, busy) } }
+/// Whichever of the two the job is for.
+fn any_job(job: cells.RawJob) -> cells.Answer needs { Outside, Model } { if job.is_like(Model.job_ask(NOTHING)) { Model.perform(job) } else { Outside.perform(job) } }
+
+/// Says what it does next by how often it has spoken: tools of every kind, some at once, and in the end something to say.
+fn pretended(ask: Ask, busy: u64) -> Thought {
+    {
+        let n: u64 = 0
+        for l in ask.lines { if l is .Agent { .. } { n += 1 } }
+        let h = std.hash.blake3(std.bytes.of_str("${ask.agent} ${ask.step} $n"))
+        if busy > 0 && h[0].to_u64() % busy == 0 { return .Busy { why: "overloaded", wait: 0 } }
+        if !sound(ask.lines) { return .No { why: "these lines make no sense" } }
+        let helper = !ask.tools.contains("helper")
+        let id = "a${ask.agent}s${ask.step}"
+        if ask.tools.is_empty() || n >= (if helper { 2u64 } else { 5u64 }) { return .Said { said: Said { text: "all done, ${ask.agent}" } } }
+        let calls: Vec<Call> = match n {
+            0 => [Call { id: "$id-0", tool: "shell", input: r#"{"command":"make"}"# }, Call { id: "$id-1", tool: "read", input: r#"{"path":"a"}"# }]
+            1 => [Call { id: "$id-0", tool: "spread", input: r#"{"command":"test {item}","items":["a","b","c","d","e"],"repeat":true}"# }]
+            2 => [Call { id: "$id-0", tool: "helper", input: r#"{"task":"one"}"# }, Call { id: "$id-1", tool: "helper", input: r#"{"task":"two"}"# }]
+            3 => [Call { id: "$id-0", tool: "tell", input: r#"{"agent":2,"text":"hello"}"# }, Call { id: "$id-1", tool: "none", input: "{}" }, Call { id: "$id-2", tool: "shell", input: "{" }]
+            _ => [Call { id: "$id-0", tool: "spread", input: r#"{"command":"publish {item}","items":["x","y"],"repeat":false}"# }]
+        }
+        .Said { said: Said { text: "step $n", calls, finish: .Tools } }
+    }
+}
+
+struct Hand { name: str, at: Vec<Piece>, over: Vec<(u64, u64)> = [] }
+/// `ran`: how often each piece was begun, by its command, item and work.
+struct Result { ran: Map<str, u64>, talks: Map<u64, Talk>, rounds: u64 }
+
+fn play(keep: std.sync.Shared<std.sync.Mutex<Shelf>>, trouble: bool, die: bool) -> Result needs { std.test.Asserts, std.Gen, Outside, Store, Model } {
+    let w: cells.World<Team> = cells.world()
+    let ran: Map<str, u64> = Map.new()
+    let hands: Vec<Hand> = [Hand { name: "m0", at: [] }, Hand { name: "m1", at: [] }]
+    let _ = w.start_as(1, Board.msg_start())
+    let (now, born, rounds): (u64, u64, u64) = (1_000_000, 2, 0)
+    {
+        let mine = Settings { model: "pretend", folder: "/f" }
+        for i in 0..1 + Gen.below(3) { let _ = w.look(w.start_as(1, Agents.msg_start()), Agents.msg_say(Input { key: "u$i", text: "do $i", steer: Gen.bool(), settings: .Some(mine.clone()) })) }
+        let _ = Outside.put(1, Input { key: "u9", text: "do it", settings: .Some(mine) })
+        while rounds < 400 {
+            rounds += 1
+            let rough = trouble && rounds < 60
+            for (a, names) in Store.busy() { w.send(w.start_as(a, Agents.msg_start()), Agents.msg_wake(now, names)) }
+            w.run_with(if rough { cells.Trouble { crash: 12, slow: 10 } } else { cells.no_trouble() }, { job => .Some(any_job(job)) })
+            for i in 0..hands.len() {
+                if die && rounds < 60 && Gen.below(12) == 0 { hands[i] = Hand { name: "m$born", at: [] }; born += 1; continue }
+                // Some of what it is at gets done, and counts as under way until its order has saved that.
+                for p in hands[i].at { if !Gen.bool() && !hands[i].over.contains((p.work, p.item)) { hands[i].over.push((p.work, p.item)) } }
+                let left: Vec<Piece> = []
+                for p in hands[i].at {
+                    let phone = w.start_as(number_for(p.work, "${p.item}"), Phones.msg_start())
+                    if hands[i].over.contains((p.work, p.item)) { if w.look(phone, Phones.msg_got()) { continue }; w.send(phone, Phones.msg_call(p.by, p.work, p.item, "ok ${p.name}")) }
+                    left.push(p.clone())
+                }
+                hands[i].at = left
+                let more = w.look(Board.at(1, 1), Board.msg_take(hands[i].name.clone(), ["folder:/f", "files", "shell"], 3, [(p.by, p.work, p.item) for p in hands[i].at], now))
+                for p in more {
+                    if Gen.below(8) == 0 && rough { continue }
+                    if !w.there(p.by) || !w.look(p.by, Works.msg_may(p.item)) { continue }
+                    let key = "${if p.repeat { "again" } else { "once" }} ${if p.what is .Shell { command } { command.clone() } else { "file" }} ${p.name} ${p.work}"
+                    ran.insert(key.clone(), (ran.lookup(key) ?? 0) + 1)
+                    hands[i].at.push(p.clone())
+                }
+            }
+            now += 1_000
+            if Store.busy().is_empty() { break }
+        }
+        w.check(Store.busy().is_empty(), "everybody comes to rest")
+    }
+    let talks: Map<u64, Talk> = Map.new()
+    std.sync.Shared.with(keep) { a => a.with { mut x => for (n, log) in x.log.entries() { let t = Talk {}; for b in log { for e in b { t.take(e) } }; talks.insert(n, t) } } }
+    Result { ran, talks, rounds }
+}
+
+@trials(30)
+prop "without trouble all of it is done, each thing once" {
+    let keep = shelf()
+    let r = provide { Store.Memory(std.sync.Shared.share(keep)), Model.Pretend(0) } { provide { Outside.Live(1) } { play(keep, false, false) } }
+    std.sync.Shared.release_with(move keep) { move a => let _ = std.sync.Mutex.into_inner(move a) }
+    for (_, n) in r.ran.entries() { assert n == 1 }
+    let t = r.talks.lookup(1) ?? Talk {}
+    assert !t.on && sound(t.lines) && t.ended("u9") is .Some("all done, 1")
+    // Itself, the two helpers of its first turn, and the one it told something.
+    assert r.talks.len() >= 4
+    let told = false
+    for l in (r.talks.lookup(2) ?? Talk {}).lines { if l is .User { text } { if text == "Agent 1 says: hello" { told = true } } }
+    assert told
+    for (_, k) in r.talks.entries() { for l in k.lines { if l is .Results { all } { for o in all { assert !o.text.contains("interrupted") } } } }
+}
+@trials(80)
+prop "through crashes and machines that go away it is finished, and what must not be done twice is not" {
+    let keep = shelf()
+    let r = provide { Store.Memory(std.sync.Shared.share(keep)), Model.Pretend(5) } { provide { Outside.Live(1) } { play(keep, true, true) } }
+    std.sync.Shared.release_with(move keep) { move a => let _ = std.sync.Mutex.into_inner(move a) }
+    for (k, n) in r.ran.entries() { if k.starts_with("once") { assert n == 1 } }
+    let t = r.talks.lookup(1) ?? Talk {}
+    assert !t.on && t.waiting.is_empty() && sound(t.lines) && t.ended("u9") is .Some(_)
+    for (_, k) in r.talks.entries() { assert !k.on && sound(k.lines) }
+}
+prop "a piece that must not be done twice is begun once, whatever the board thinks, and none that is done" {
+    let w: cells.World<Team> = cells.world()
+    let what: What = .Shell { command: "x" }
+    for repeat in [false, true] {
+        let id = w.start(Works.msg_start(if repeat { 1u64 } else { 2u64 }))
+        assert !w.look(id, Works.msg_may(0))
+        assert w.look(id, Works.msg_begin(Order { agent: 1, call: "c", what: what.clone(), items: ["a", "b"], folder: "/f", repeat }, false))
+        assert w.look(id, Works.msg_may(0))
+        assert w.look(id, Works.msg_may(0)) == repeat
+        // Whoever had it is gone: one that may be repeated is, and the other never.
+        w.send(id, Works.msg_lost(0))
+        w.run_with(cells.no_trouble(), { _job => .None })
+        assert w.look(id, Works.msg_may(0)) == repeat
+        // And one that nobody has begun may still be.
+        w.send(id, Works.msg_lost(1))
+        w.run_with(cells.no_trouble(), { _job => .None })
+        assert w.look(id, Works.msg_may(1)) && !w.look(id, Works.msg_may(2))
+    }
+}

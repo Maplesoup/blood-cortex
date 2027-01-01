@@ -1,0 +1,170 @@
+/// What an agent has done for it outside of actors: keeping what it has been through. Asking the model is a web request, see `model.blood`.
+namespace cortex
+
+@derive(bind.Pack, std.Eq, std.Show) pub struct Saved { log: Vec<Vec<Event>> = [], inputs: Vec<Input> = [] }
+/// `Other`: there is another entry with that number, from an earlier life of the same agent.
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Wrote { Ok, Other, No }
+@derive(cells.Jobs)
+pub shareable service Outside {
+    fn put(agent: u64, i: Input) -> bool
+    /// The same for something that another agent is to do, and what came of it once it has.
+    fn help(agent: u64, i: Input) -> Option<str>
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote
+    fn read(agent: u64) -> Option<Saved>
+    /// These have been dealt with, and how that ended. Once all have, nobody needs to wake it any more.
+    fn settle(agent: u64, ended: Vec<(str, str)>) -> bool
+    /// How piece `item` of `work` ended, and all that is known of `work`: so that nothing that is done is done again.
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>>
+    /// A number for this program on this machine, another one each time it is started. What was asked for under another will never be answered.
+    fn here() -> u64
+}
+
+/// Where talks are kept. Each entry is made once and never changed.
+pub shareable service Store {
+    fn put(agent: u64, i: Input) -> bool
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote
+    fn read(agent: u64) -> Option<Saved>
+    fn settle(agent: u64, keys: Vec<str>) -> bool
+    /// How piece `item` of `work` ended, and all that is known of `work`: so that nothing that is done is done again.
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>>
+    /// The agents that still have something to do, and the names, see [[key_name]], of what they have been told and not dealt with.
+    fn busy() -> Vec<(u64, Vec<str>)>
+    /// Has the agent look soon at what there is for it. It would by itself, a little later.
+    fn nudge(agent: u64)
+    /// On which machine the agent lives, and how many it has lived on. `.None`: that can not be told.
+    fn home(agent: u64) -> Option<(u64, u64)>
+    /// It lives on `machine` from now on, if it has lived on `after` until now.
+    fn move_to(agent: u64, machine: u64, after: u64) -> bool
+}
+pub layer Outside.Live(place: u64): Outside needs { Store } {
+    fn put(agent: u64, i: Input) -> bool { Store.put(agent, i) }
+    fn help(agent: u64, i: Input) -> Option<str> {
+        if Store.kept(number_for(0, i.key)) is .Some(v) { if !v.is_empty() { return .Some(v[0].2.clone()) } }
+        let _ = Store.put(agent, i)
+        .None
+    }
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote { Store.append(agent, seq, events) }
+    fn read(agent: u64) -> Option<Saved> { Store.read(agent) }
+    fn settle(agent: u64, ended: Vec<(str, str)>) -> bool {
+        // What another agent asked for has its number before a `/`, and that one finds here what came of it.
+        for (key, end) in ended {
+            let i = key.find("/") ?? { continue }
+            if !Store.keep(number_for(0, key), 0, true, end) { return false }
+            let from = std.num.parse_u64(key[0..i].clone()) ?? 0
+            if from != 0 { Store.nudge(from) }
+        }
+        Store.settle(agent, [k.clone() for (k, _) in ended])
+    }
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { Store.keep(work, item, ok, text) }
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { Store.kept(work) }
+    fn here() -> u64 { place }
+}
+
+/// In the records of [helix](../helix), which are there as long as most of the machines that keep them are: `agents/log/7/00000003` is entry 3 of agent 7,
+/// `agents/in/7/..` what has been said to it, `agents/busy/7/..` that this has not been dealt with, `agents/work/..` how pieces of work ended, and `agents/home/7/..` on
+/// which machines it has lived. Each is written once and never changed: of two who write the same one hears of it. `bell` gets the agents that should be woken.
+pub layer Store.Records(bell: std.sync.Channel<u64>): Store needs { helix.Quorum } {
+    fn put(agent: u64, i: Input) -> bool {
+        let name = key_name(i.key)
+        let key = "agents/in/$agent/$name"
+        let .Some(was) = helix.Quorum.look(.Get { key: key.clone() }) else { return false }
+        if was.is_empty() {
+            let .Some(all) = helix.Quorum.look(.List { below: "agents/in/$agent/", after: "", most: 1_000_000, values: false }) else { return false }
+            if helix.Quorum.write([.Once { key, value: packed_in((all.len(), i.clone())) }, .Once { key: "agents/busy/$agent/$name", value: [] }]) is .None { return false }
+        }
+        let _ = bell.try_send(agent)
+        true
+    }
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote { once("agents/log/$agent/${padded(seq)}", packed_in(events)) }
+    fn read(agent: u64) -> Option<Saved> {
+        let s = Saved {}
+        let .Some(log) = everything("agents/log/$agent/") else { return .None }
+        for (name, b) in log {
+            // One that is missing would make nonsense of the rest.
+            if name != padded(s.log.len()) { return .None }
+            s.log.push(try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None })
+        }
+        let .Some(told) = everything("agents/in/$agent/") else { return .None }
+        let all: Vec<(u64, Input)> = []
+        for (_, b) in told { all.push(try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }) }
+        all.sort_by { a, b => a.0.cmp(b.0) }
+        for (_, i) in all { s.inputs.push(i.clone()) }
+        .Some(s)
+    }
+    fn settle(agent: u64, keys: Vec<str>) -> bool { helix.Quorum.write([.Drop { key: "agents/busy/$agent/${key_name(k)}" } for k in keys]) is .Some(_) }
+    // Whichever was first counts.
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { once("agents/work/$work/${padded(item)}", packed_in((item, ok, text.clone()))) != .No }
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> {
+        let out: Vec<(u64, bool, str)> = []
+        let .Some(all) = everything("agents/work/$work/") else { return .None }
+        for (_, b) in all { out.push(try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }) }
+        .Some(out)
+    }
+    fn busy() -> Vec<(u64, Vec<str>)> {
+        let all: Map<u64, Vec<str>> = Map.new()
+        for r in helix.Quorum.look(.List { below: "agents/busy/", after: "", most: 100_000, values: false }) ?? [] {
+            let at = r.key.split("/")
+            if at.len() != 4 { continue }
+            let n = std.num.parse_u64(at[2].clone()) ?? { continue }
+            let v = all.lookup(n) ?? []
+            v.push(at[3].clone())
+            all.insert(n, v)
+        }
+        [(n, v.clone()) for (n, v) in all.entries()]
+    }
+    fn nudge(agent: u64) { let _ = bell.try_send(agent) }
+    fn home(agent: u64) -> Option<(u64, u64)> {
+        let .Some(all) = everything("agents/home/$agent/") else { return .None }
+        if all.is_empty() { return .Some((0, 0)) }
+        let m: u64 = try { let b = all[all.len() - 1].1.clone(); let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }
+        .Some((m, all.len()))
+    }
+    fn move_to(agent: u64, machine: u64, after: u64) -> bool { once("agents/home/$agent/${padded(after)}", packed_in(machine)) == .Ok }
+}
+fn packed_in<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
+fn once(key: str, value: Vec<u8>) -> Wrote needs { helix.Quorum } { match helix.Quorum.write([.Once { key: key.clone(), value: value.clone() }]) { .Some(did) => if did.is_empty() || did[0] == .Ok { .Ok } else { .Other }, .None => .No } }
+/// All that begins like this, by the rest of its name.
+fn everything(below: str) -> Option<Vec<(str, Vec<u8>)>> needs { helix.Quorum } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let after = ""
+    loop {
+        let .Some(rows) = helix.Quorum.look(.List { below: below.clone(), after: after.clone(), most: 50, values: true }) else { return .None }
+        if rows.is_empty() { return .Some(out) }
+        for r in rows { after = r.key.clone(); out.push((r.key[below.len()..r.key.len()].clone(), r.value.clone())) }
+    }
+}
+fn padded(n: u64) -> str { let s = "$n"; while s.len() < 8 { s = "0$s" }; s }
+fn key_name(k: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(k)))[0u64..24u64].clone() }
+
+/// In memory, for tests.
+pub struct Shelf { work: Map<u64, Vec<(u64, bool, str)>>, log: Map<u64, Vec<Vec<Event>>>, inputs: Map<u64, Vec<Input>>, busy: Vec<(u64, str)> }
+pub fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new(std.sync.Mutex.new(Shelf { work: Map.new(), log: Map.new(), inputs: Map.new(), busy: [] })) }
+pub layer Store.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Store {
+    fn put(agent: u64, i: Input) -> bool {
+        std.sync.Shared.with(all) { a => a.with { mut x =>
+            let v = x.inputs.lookup(agent) ?? []
+            for o in v { if o.key == i.key { return true } }
+            v.push(i.clone()); x.inputs.insert(agent, v); x.busy.push((agent, i.key.clone()))
+            true
+        } }
+    }
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote {
+        std.sync.Shared.with(all) { a => a.with { mut x =>
+            let v = x.log.lookup(agent) ?? []
+            if seq < v.len() { return if v[seq] == events { .Ok } else { .Other } }
+            if seq > v.len() { return .No }
+            v.push(events.clone()); x.log.insert(agent, v)
+            .Ok
+        } }
+    }
+    fn read(agent: u64) -> Option<Saved> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(Saved { log: x.log.lookup(agent) ?? [], inputs: x.inputs.lookup(agent) ?? [] }) } } }
+    fn settle(agent: u64, keys: Vec<str>) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => x.busy.retain { b => !(b.0 == agent && keys.contains(b.1)) } } }; true }
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let v = x.work.lookup(work) ?? []; if !v.any({ k => k.0 == item }) { v.push((item, ok, text.clone())); x.work.insert(work, v) }; true } } }
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(x.work.lookup(work) ?? []) } } }
+    fn busy() -> Vec<(u64, Vec<str>)> { std.sync.Shared.with(all) { a => a.with { mut x => let m: Map<u64, Vec<str>> = Map.new(); for b in x.busy { let v = m.lookup(b.0) ?? []; v.push(key_name(b.1)); m.insert(b.0, v) }; [(n, v.clone()) for (n, v) in m.entries()] } } }
+    fn nudge(_agent: u64) {}
+    fn home(_agent: u64) -> Option<(u64, u64)> { .Some((1, 1)) }
+    fn move_to(_agent: u64, _machine: u64, _after: u64) -> bool { false }
+}

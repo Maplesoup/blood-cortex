@@ -1,0 +1,9 @@
+/// `agents`: a program of agents that runs on as many machines as there are, see `README.md`. `release` builds and runs it; as a program of its own
+/// it is what people talk to the agents with.
+Package {
+    name: "cortexapp"
+    version: "0.1.0"
+    src: "."
+    entry: "cortexapp.main"
+    deps: [Dep { name: "graft" }, Dep { name: "cells", allow_ffi: true }, Dep { name: "cortex", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }, Dep { name: "helix", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }, Dep { name: "poke", caps: [.Clock, .Fs, .Scheduler] }]
+}

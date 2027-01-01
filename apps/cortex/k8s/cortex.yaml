@@ -1,0 +1,84 @@
+# Agents on Kubernetes, with Claude Code signed in by a token that every pod gets when it starts. Not tried on a cluster yet.
+#
+#   claude setup-token                                      # once, where there is a browser; put what it says in the file `token`
+#   kubectl create secret generic claude --from-file=token  # and delete the file
+#   kubectl create secret generic cortex-group --from-file=group=.graft/group --from-file=graft.pub
+#   kubectl apply -f cortex.yaml
+#
+# Another token:  kubectl create secret generic claude --from-file=token --dry-run=client -o yaml | kubectl apply -f -
+# Pods see it within a minute or two, and use it the next time Claude Code is started. Another subscription: another secret, and another StatefulSet
+# with the same `NODES`, which uses it.
+apiVersion: v1
+kind: Service
+metadata: { name: cortex-nodes }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: cortex }
+  ports: [{ name: nodes, port: 7900 }]
+---
+# Only nodes may speak to nodes. Works only if the cluster's network goes by such rules.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cortex-nodes }
+spec:
+  podSelector: { matchLabels: { app: cortex } }
+  policyTypes: [Ingress]
+  ingress: [{ from: [{ podSelector: { matchLabels: { app: cortex } } }] }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: cortex }
+data:
+  cortex.json: |
+    {"records": "/records/cortex.db", "copies": 3, "folders": ["/shared/work"], "model": "claude-code", "check": "true", "claude": {"token": "/claude/token"}}
+---
+# All pods work on the same files, so this has to be storage that many can write to at once (NFS, EFS, Filestore, Azure Files).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: cortex-shared }
+spec: { accessModes: [ReadWriteMany], resources: { requests: { storage: 20Gi } } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: cortex }
+spec:
+  serviceName: cortex-nodes
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector: { matchLabels: { app: cortex } }
+  template:
+    metadata: { labels: { app: cortex } }
+    spec:
+      automountServiceAccountToken: false
+      # Sandboxes are made of user namespaces, which a pod may only make if it has one of its own (Kubernetes 1.33 or later, and nodes that can).
+      hostUsers: false
+      securityContext: { runAsUser: 1000, runAsNonRoot: true, fsGroup: 1000 }
+      containers:
+        - name: cortex
+          image: YOUR-REGISTRY/cortex:1      # made with the Dockerfile here
+          workingDir: /node
+          securityContext: { procMount: Unmasked, seccompProfile: { type: Unconfined }, appArmorProfile: { type: Unconfined } }
+          command: [start.sh]
+          env:
+            - { name: CAPSULE_HOME, value: /node/sandboxes }      # on a disk of the machine, as the folder `node` is
+            - { name: NODES, value: cortex-nodes }
+            - { name: RELEASE, value: /app/cortexapp-1.so }
+            - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          volumeMounts:
+            - { name: node, mountPath: /node }
+            - { name: config, mountPath: /node/cortex.json, subPath: cortex.json }
+            - { name: claude, mountPath: /claude, readOnly: true }      # a folder and not a subPath, or another token would not get here
+            - { name: group, mountPath: /secrets, readOnly: true }
+            - { name: shared, mountPath: /shared }
+            - { name: records, mountPath: /records }      # a disk for each pod, that is there again when the pod is
+      volumes:
+        - { name: node, emptyDir: {} }
+        - { name: config, configMap: { name: cortex } }
+        - { name: claude, secret: { secretName: claude, defaultMode: 0440 } }
+        - { name: group, secret: { secretName: cortex-group, defaultMode: 0440 } }
+        - { name: shared, persistentVolumeClaim: { claimName: cortex-shared } }
+  volumeClaimTemplates:
+    - metadata: { name: records }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }

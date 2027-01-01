@@ -1,0 +1,135 @@
+/// The tools on real files, what is saved in real files, and how Anthropic's format is written and read.
+namespace cortex
+
+fn on_file(folder: str, tool: str, input: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, home: 1, by: Works.at(1, 1), item: 0, name: "", what: .File { tool: tool.clone(), input: input.clone() }, folder: folder.clone(), needs: [], limit: 5_000, repeat: true }) }
+fn on_shell(folder: str, command: str, name: str, limit: u64) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, home: 1, by: Works.at(1, 1), item: 0, name: name.clone(), what: .Shell { command: command.clone() }, folder: folder.clone(), needs: [], limit, repeat: true }) }
+
+test "files are written, read, edited and found" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.test.TempDir.with_prefix("cortex")?
+        defer std.test.TempDir.close_quiet(move td)
+        let f = std.test.TempDir.join(td, "in")?
+        std.sys.Fs.make_dir_all(f)?
+        assert on_file(f, "write", r#"{"path":"src/a.txt","content":"one\ntwo\nthree\ntwo\n"}"#) == (true, "Created file successfully: src/a.txt")
+        assert on_file(f, "read", r#"{"path":"src/a.txt"}"#) == (true, "1: one\n2: two\n3: three\n4: two\n")
+        assert on_file(f, "read", r#"{"path":"src/a.txt","offset":2,"limit":2}"#) == (true, "2: two\n3: three\n\n(there is more. Use `offset`: 4 to go on)")
+        assert on_file(f, "read", r#"{"path":"."}"#) == (true, "src/\n")
+        assert !on_file(f, "read", r#"{"path":"src/b.txt"}"#).0
+        assert on_file(f, "edit", r#"{"path":"src/a.txt","oldString":"two","newString":"2"}"#).1.contains("Found 2 matches")
+        assert on_file(f, "edit", r#"{"path":"src/a.txt","oldString":"four","newString":"2"}"#).1.contains("Could not find")
+        assert on_file(f, "edit", r#"{"path":"src/a.txt","oldString":"two\nthree","newString":"2\n3"}"#).0
+        assert on_file(f, "read", r#"{"path":"HERE/src/a.txt"}"#.replace("HERE", f)) == (true, "1: one\n2: 2\n3: 3\n4: two\n")
+        assert on_file(f, "search", r#"{"pattern":"^t"}"#) == (true, "./src/a.txt:4:two\n")
+        assert on_file(f, "search", r#"{"pattern":"zzz"}"#) == (true, "Nothing matches")
+        assert on_file(f, "write", r#"{"path":"b"}"#).1.contains("Invalid tool arguments")
+    }
+}
+test "nothing outside the folder is touched, not even by way of a link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.test.TempDir.with_prefix("cortex")?
+        defer std.test.TempDir.close_quiet(move td)
+        let f = std.test.TempDir.join(td, "in")?
+        std.sys.Fs.make_dir_all(f)?
+        assert on_shell(f, "echo secret > ../out.txt; ln -s .. up; ln -s $(pwd) self", "", 5_000).0
+        for p in ["../out.txt", "up/out.txt", "/etc/passwd", "a/../../out.txt", "../in-2/x"] {
+            assert !on_file(f, "read", "{\"path\":\"$p\"}").0
+            assert on_file(f, "write", "{\"path\":\"$p\",\"content\":\"x\"}").1.contains("is not inside")
+        }
+        assert on_file(f, "write", r#"{"path":"self/new/x","content":"x"}"#).0
+        assert on_file(f, "read", r#"{"path":"new/x"}"#) == (true, "1: x\n")
+    }
+}
+test "commands: output, exit code, an item with quotes, and one that takes too long with all it has started" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.test.TempDir.with_prefix("cortex")?
+        defer std.test.TempDir.close_quiet(move td)
+        let f = std.test.TempDir.join(td, "in")?
+        std.sys.Fs.make_dir_all(f)?
+        assert on_shell(f, "echo a; echo b >&2; exit 3", "", 5_000) == (false, "a\nb\n\n\nExit code: 3")
+        assert on_shell(f, "printf %s {item}", "it's $$(id) \"x\"", 5_000) == (true, "it's $$(id) \"x\"")
+        assert on_shell(f, "true", "", 5_000) == (true, "(no output)")
+        let slow = on_shell(f, "echo began; (sleep 2; echo late > late) & sleep 30", "", 1_000)
+        assert !slow.0 && slow.1.contains("began") && slow.1.contains("stopped after 1 seconds")
+        let _ = on_shell(f, "sleep 2", "", 5_000)
+        assert !on_file(f, "read", r#"{"path":"late"}"#).0
+        let long = on_shell(f, "seq 1 100000", "", 5_000).1
+        assert long.ends_with("99999\n100000\n") && long.len() <= MOST_BYTES && cut_short(long) == long
+    }
+}
+test "what is saved is there again, and an entry is never replaced" {
+    let all: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>> = std.sync.Shared.new(std.sync.Mutex.new(Map.new()))
+    let bell: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    provide { helix.Quorum.Pretend(std.sync.Shared.share(all)) } { provide { Store.Records(bell) } {
+        let i = Input { key: "a", text: "hello" }
+        assert Store.busy().is_empty()
+        assert Store.put(7, i) && Store.put(7, i) && Store.put(7, Input { key: "b", text: "more" })
+        assert Store.append(7, 0, [.Over { why: "x" }]) == .Ok
+        assert Store.append(7, 0, [.Over { why: "x" }]) == .Ok
+        assert Store.append(7, 0, [.Over { why: "y" }]) == .Other
+        assert Store.append(7, 1, [.Over { why: "z" }]) == .Ok
+        let s = Store.read(7) ?? Saved {}
+        assert s.log.len() == 2 && s.log[0] == [.Over { why: "x" }] && s.inputs.len() == 2 && s.inputs[0].text == "hello"
+        assert Store.busy().len() == 1 && Store.busy()[0].1.len() == 2
+        assert Store.settle(7, ["a"]) && Store.busy()[0].1 == [key_name("b")]
+        assert Store.settle(7, ["b"]) && Store.busy().is_empty()
+        // It lives nowhere, then on 3, and of two that take it over from there one gets it.
+        assert Store.home(7) == .Some((0, 0)) && Store.move_to(7, 3, 0) && Store.home(7) == .Some((3, 1))
+        assert Store.move_to(7, 1, 1) && !Store.move_to(7, 2, 1) && Store.home(7) == .Some((1, 2))
+        for i in 0u64..130u64 { assert Store.keep(9, i, true, "$i") }
+        assert (Store.kept(9) ?? []).len() == 130 && bell.try_recv() is .Ok(7)
+    } }
+    std.sync.Shared.release_with(move all) { move a => let _ = std.sync.Mutex.into_inner(move a) }
+    std.sync.Channel.release<u64>(move bell)
+}
+
+test "what goes to Anthropic, and what comes back" {
+    let said = Said { text: "Let me see.", calls: [Call { id: "t1", tool: "read", input: r#"{"path":"a"}"# }], finish: .Tools }
+    let a = Ask { agent: 1, step: 2, settings: Settings { system: "Be \"brief\"" }, lines: [.User { text: "Hi" }, .Agent { said }, .Results { all: [Outcome { call: "t1", text: "1: x", failed: false }] }, .User { text: "And?" }], tools: ["read"] }
+    let b = anthropic_body(a)
+    let c = std.json.Cursor.new(std.bytes.of_str(b).view_of())
+    assert c.field("model")?.as_str()? == "claude-sonnet-5-6"
+    // Three messages: what the user says after the results goes with them.
+    let (n, m) = (0u64, c.field("messages")?)
+    while m.next_elem()? is .Some(_) { n += 1 }
+    assert n == 3
+    assert b.contains(r#"{"type":"tool_use","id":"t1","name":"read","input":{"path":"a"}}"#)
+    assert b.contains(r#"{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"1: x"},{"type":"text","text":"And?","cache_control":{"type":"ephemeral"}}"#)
+    a.tools = []
+    assert anthropic_body(a).contains(r#""tool_choice":{"type":"none"}"#)
+
+    let t = thought_in(200, r#"{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"t2","name":"shell","input":{"command":"ls \"a\""}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"cache_read_input_tokens":7,"output_tokens":3}}"#, 0)
+    assert t == .Said { said: Said { text: "ok", calls: [Call { id: "t2", tool: "shell", input: r#"{"command":"ls \"a\""}"# }], finish: .Tools, tokens_in: 12, tokens_out: 3 } }
+    let cut = thought_in(200, r#"{"content":[{"type":"tool_use","id":"t2","name":"shell","input":{}}],"stop_reason":"max_tokens","usage":{"output_tokens":3}}"#, 0)
+    assert if cut is .Said { said } { said.calls.is_empty() && said.finish == .Length } else { false }
+    assert thought_in(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, 0) == .Busy { why: "the model answers with 529: Overloaded", wait: 0 }
+    assert thought_in(401, r#"{"error":{"message":"invalid x-api-key"}}"#, 0) == .No { why: "the model answers with 401: invalid x-api-key" }
+    assert thought_in(200, "<html>", 0) is .Busy { .. }
+}
+
+test "a step for Claude Code: what is new for the machine that knows the session, and all of it for another" {
+    let s = Settings { model: "claude-code/opus", folder: "/f" }
+    let t = Talk {}
+    t.take(.Step { took: [Input { key: "a", text: "one", settings: .Some(s) }], note: "" })
+    let o = order_for_claude(t, 7)
+    assert if o.what is .Claude { new, all, session, model, .. } { new == "one" && all == "one" && session == "" && model == "opus" } else { false }
+    assert !o.repeat && o.needs == ["folder:/f", "claude-code"]
+    t.take(.Said { said: Said { text: "yes", session: "s1" } })
+    t.take(.Step { took: [Input { key: "b", text: "two" }], note: "" })
+    let two = order_for_claude(t, 7)
+    assert if two.what is .Claude { new, all, session, .. } { new == "two" && session == "s1" && all.contains("Said to you: one") && all.contains("You said: yes") && all.contains("Said to you: two") } else { false }
+    assert two.call != o.call
+    // Lost on the way: it is asked once more, and told so, three times at most. Having used up a subscription does not count.
+    for _ in 0..5 { t.take(.Said { said: Said { finish: .Spent } }); assert t.next() == .Save { events: [.Step { took: [], note: SPENT_NOTE.clone() }] }; t.take(.Step { took: [], note: SPENT_NOTE.clone() }) }
+    for _ in 0..2 { t.take(claude_event("interrupted: gone")); assert t.next() == .Save { events: [.Step { took: [], note: BROKEN.clone() }] }; t.take(.Step { took: [], note: BROKEN.clone() }) }
+    t.take(claude_event("interrupted: gone"))
+    assert t.next() == .Save { events: [.Over { why: "it was interrupted three times" }] }
+}
+fn claude_event(text: str) -> Event { match claude_said(text, true) { .Said { said } => .Said { said: said.clone() }, _ => .Over { why: "" } } }
+test "what Claude Code answers" {
+    let good = claude_answer(r#"{"type":"result","is_error":false,"result":"Hello","session_id":"s1","usage":{"input_tokens":3,"cache_read_input_tokens":4,"output_tokens":2}}"#, "")
+    assert good.0 && claude_said(good.1, false) == .Said { said: Said { text: "Hello", session: "s1", tokens_in: 7, tokens_out: 2 } }
+    // As version 2.1.358 says it.
+    let out = claude_answer(r#"{"session_id":"x","terminal_reason":"api_error","is_error":true,"subtype":"success","api_error":"no_credential","result":"Not logged in · Please run /login"}"#, "")
+    assert !out.0 && claude_said(out.1, true) == .Said { said: Said { text: "Not logged in · Please run /login", finish: .Spent } }
+    assert claude_said(claude_answer("", "error: unknown option").1, true) == .No { why: "Claude Code: error: unknown option" }
+}

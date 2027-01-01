@@ -1,0 +1,42 @@
+/// The rules of a talk, with a model and tools that do anything.
+namespace cortex
+
+priv fn some_said(n: u64) -> Said needs { std.Gen } {
+    let finish: Finish = match Gen.below(8) { 0 => .Length, 1 => .Refused, _ => .Stop }
+    let calls: Vec<Call> = []
+    for i in 0..(if Gen.bool() { Gen.below(4) } else { 0 }) { calls.push(Call { id: "c$n-$i", tool: "t", input: "{}" }) }
+    Said { text: if Gen.below(4) == 0 { "" } else { "words $n" }, calls, finish: if calls.is_empty() { finish } else { .Tools }, tokens_in: 1, tokens_out: 1 }
+}
+
+@trials(3000)
+prop "a talk stays one that a model takes, hears everything once, and comes to rest" {
+    let t = Talk {}
+    let log: Vec<Event> = []
+    let n: u64 = 1 + Gen.below(6)
+    let said: u64 = 0
+    let key: u64 = 0
+    let done = false
+    let steps = 3 + Gen.below(5)
+    for round in 0..4000u64 {
+        if key < n && (Gen.below(6) == 0 || t.next() == .Rest) {
+            let i = Input { key: "k$key", text: "say $key", steer: Gen.bool(), settings: .Some(Settings { steps }) }
+            assert t.hear(i)
+            assert !t.hear(i)
+            key += 1
+        }
+        let events: Vec<Event> = match t.next() {
+            .Rest => { if key == n { done = true; break }; [] }
+            .Save { events } => { assert !events.is_empty(); events.clone() }
+            .Ask => { assert sound(t.lines); said += 1; [.Said { said: some_said(said) }] }
+            .Run { calls } => { assert !calls.is_empty(); let c = calls[Gen.below(calls.len())].id.clone(); [.Ended { call: c, text: "did it", failed: Gen.bool() }] }
+        }
+        for e in events { t.take(e); log.push(e.clone()) }
+        assert t.step <= steps
+    }
+    assert done && !t.on && t.waiting.is_empty() && t.owed.is_empty() && sound(t.lines)
+    for k in 0..n { assert t.ended("k$k") is .Some(x) && x != "" }
+    // Read again from what was saved it is the same.
+    let again = Talk {}
+    for e in log { again.take(e) }
+    assert again == t
+}

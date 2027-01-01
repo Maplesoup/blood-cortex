@@ -1,0 +1,134 @@
+/// Claude Code as the one that thinks: an agent whose model is `claude-code`, or `claude-code/opus`, has each of its steps done by the `claude` command
+/// on a machine that has it. Claude Code is run as it is and signs in by itself, so it goes by the subscription that machine is signed in with.
+///
+/// It uses tools of its own. What this library adds is all around it: who does what where, and that a talk goes on when a machine has gone away,
+/// is not signed in any more, or has used up what its subscription allows.
+namespace cortex
+
+/// How a machine runs it. `token`: a file with what `claude setup-token` said. It is read each time, so another may take its place at any time. Without
+/// one it is `CLAUDE_CODE_OAUTH_TOKEN`, if that is set. `args` go to `claude` as they are.
+///
+/// Each step runs in a sandbox of its own (`pkg/capsule`), where Claude Code may do what it likes: of what it changes only that comes to the folder that
+/// passes the check. `may`: what it is allowed there besides. `sandbox`: `false` lets it work on the folder itself, with all rights that this program has;
+/// then `claude auth login` is enough, and what `args` or its settings do not permit does not happen, as nobody is there to be asked.
+/// `leave`: what `elsewhere` does not send, such as folders of what has been built for this machine only.
+@derive(std.Json, std.Eq) pub struct ClaudeCode { program: Option<str>, token: Option<str>, args: Option<Vec<str>>, at_once: Option<u64>, may: Option<May>, sandbox: Option<bool>, leave: Option<Vec<str>>, machine: Option<str> }
+/// As in `capsule.Rules`; `env` as `NAME=VALUE`.
+@derive(std.Json, std.Eq) pub struct May { read: Option<Vec<str>>, cache: Option<Vec<str>>, write: Option<Vec<str>>, sites: Option<Vec<str>>, env: Option<Vec<str>>, memory: Option<u64>, processes: Option<u64>, space: Option<u64>, in_memory: Option<bool> }
+
+/// What it has said, on its way from the machine to the agent.
+@derive(std.Json) struct Answer { text: str, session: str, tokens_in: u64, tokens_out: u64 }
+
+const CLAUDE_CODE: str = "claude-code"
+/// Milliseconds: how long one step may take, and how long a machine leaves it alone that has used up its share, and one where it can not be used.
+const CLAUDE_TAKES: u64 = 7_200_000
+const SPENT: u64 = 300_000
+const UNFIT: u64 = 60_000
+/// Before what is to be tried again, elsewhere or later.
+const AGAIN: str = "again: "
+const BROKEN: str = "The machine that you worked on went away, or your time was up, before you had answered. What you said is lost, and what you changed may be. Look at how things are, and go on from there."
+const SPENT_NOTE: str = "You had to stop before you had answered. What you said is lost, and what you changed may be. Look at how things are, and go on from there."
+
+pub fn is_claude_code(s: Settings) -> bool { s.model == CLAUDE_CODE || s.model.starts_with("$CLAUDE_CODE/") }
+pub fn think_call(step: u64) -> str { "think/$step" }
+
+/// The order for the next step of `t`: with what is new for the machine that knows the session, and with all of the talk for any other.
+pub fn order_for_claude(t: Talk, me: u64) -> Order {
+    let session = ""
+    let new = ""
+    for l in t.lines {
+        match l {
+            .Agent { said } => { if said.session != "" { session = said.session.clone() }; new = "" }
+            .User { text } => { if new != "" { new.push("\n\n") }; new.push(text) }
+            .Results { .. } => ()
+        }
+    }
+    let all = if t.lines.len() <= 1 { new.clone() } else { "This talk went on elsewhere until now. What was said:\n\n${told(t.lines)}\n\nGo on with what was said to you last. Whatever you did before has been done, in this folder." }
+    let single: Vec<str> = [""]
+    let model = if t.settings.model.len() > CLAUDE_CODE.len() + 1 { t.settings.model[CLAUDE_CODE.len() + 1..t.settings.model.len()].clone() } else { "" }
+    Order { agent: me, call: think_call(t.steps), what: .Claude { agent: me, new, all, session, model, system: t.settings.system.clone(), check: t.settings.check.clone() }, items: single, folder: t.settings.folder.clone(), needs: ["folder:${t.settings.folder}", CLAUDE_CODE.clone()], limit: CLAUDE_TAKES }
+}
+fn told(lines: Vec<Line>) -> str {
+    let out = ""
+    for l in lines {
+        if out != "" { out.push("\n\n") }
+        match l { .User { text } => { out.push("Said to you: "); out.push(text) }, .Agent { said } => { out.push("You said: "); out.push(said.text) }, .Results { .. } => () }
+    }
+    out
+}
+
+/// What the end of its order means for the agent.
+pub fn claude_said(text: str, failed: bool) -> Thought {
+    if !failed {
+        return try { let a = std.json.decode<Answer>(text)?; .Said { said: Said { text: a.text.clone(), session: a.session.clone(), tokens_in: a.tokens_in, tokens_out: a.tokens_out } } } catch { _ => .No { why: "nonsense from the machine" } }
+    }
+    if text.starts_with("interrupted") { return .Said { said: Said { finish: .Broken } } }
+    if text.starts_with(AGAIN) { return .Said { said: Said { text: text[AGAIN.len()..text.len()].clone(), finish: .Spent } } }
+    .No { why: text.clone() }
+}
+
+/// What the shell does before it: no key may be in the way of the subscription, or all would be paid for apart.
+fn before(c: ClaudeCode) -> str {
+    let s = "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_PROFILE ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY\n"
+    if c.token is .Some(f) { if f != "" { s.push("CLAUDE_CODE_OAUTH_TOKEN=$$(cat ${quoted(f)}) || exit 9\nexport CLAUDE_CODE_OAUTH_TOKEN\n") } }
+    s
+}
+fn boxed(c: ClaudeCode) -> bool { c.sandbox ?? true }
+fn program(c: ClaudeCode) -> str { quoted(c.program ?? "claude") }
+
+@derive(std.Json) struct SignedIn { loggedIn: bool, authMethod: Option<str> }
+/// Whether it is there, and signed in with a subscription.
+pub fn claude_ready(c: ClaudeCode) -> bool needs { std.sys.Process } {
+    let r = std.sys.command("timeout")
+    // In a sandbox nobody is signed in but by a token.
+    let none = if boxed(c) { "export CLAUDE_CONFIG_DIR=$$PWD/.agents/none\n" } else { "" }
+    r.args = ["-k", "2", "30", "/bin/sh", "-c", "${before(c)}${none}exec ${program(c)} auth status"]
+    let out = std.sys.Process.run_status(r) catch { _ => return false }
+    try { let s = std.json.decode<SignedIn>(out.stdout)?; let how = s.authMethod ?? ""; s.loggedIn && !how.starts_with("api_key") && !how.starts_with("third_party") } catch { _ => false }
+}
+
+/// Has it do one step on the folder itself. What is said to it goes by way of a file in `.agents`, which is taken away afterwards.
+pub fn run_claude(c: ClaudeCode, p: Piece, new: str, all: str, session: str, model: str, system: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let here = std.sys.Fs.resolve(".") ?? { return (false, "there is no folder to work from") }
+    let file = "$here/.agents/${p.work}"
+    try { std.sys.Fs.make_dir_all("$here/.agents")? } catch { _ => return (false, "what is said to Claude Code could not be written") }
+    let r = one_run(c, p, file, if session == "" { all } else { new }, session, model, system)
+    // Another machine has that session.
+    if session != "" && !r.0 && r.1.contains("No conversation found") { r = one_run(c, p, file, all, "", model, system) }
+    let _ = try std.sys.Fs.remove(file)
+    r
+}
+fn one_run(c: ClaudeCode, p: Piece, file: str, text: str, session: str, model: str, system: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    try { std.sys.Fs.write(file, std.bytes.of_str(text))? } catch { _ => return (false, "what is said to Claude Code could not be written") }
+    let line = "${program(c)} -p --output-format json"
+    if session != "" { line.push(" --resume ${quoted(session)}") }
+    if model != "" { line.push(" --model ${quoted(model)}") }
+    if system != "" { line.push(" --append-system-prompt ${quoted(system)}") }
+    for a in c.args ?? ["--permission-mode", "acceptEdits"] { line.push(" ${quoted(a)}") }
+    let r = std.sys.command("timeout")
+    r.args = ["-k", "10", "${std.num.max(p.limit / 1_000, 1)}", "/bin/sh", "-c", "${before(c)}$line < ${quoted(file)} &
+C=$$!; N=$$(ps -o ppid= -p $$PPID)
+while kill -0 $$C 2>/dev/null; do [ -e ${quoted(file)} ] && kill -0 $$N 2>/dev/null || kill 0; sleep 0.5; done
+wait $$C"]
+    r.cwd = p.folder.clone()
+    let out = std.sys.Process.run_status(r) catch { e => return (false, "Claude Code could not be run: $e") }
+    if out.status is .Code { code: 124 } { return (false, "interrupted: it took longer than ${p.limit / 60_000} minutes") }
+    claude_answer(out.stdout, out.stderr)
+}
+
+/// It is stopped, with all that it has started, once its file is gone or this program is: two of them at the same work would get in each other's way.
+fn stop_claude(work: u64) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(".agents/$work"); let _ = try std.sys.Fs.remove(".agents/ask/$work/said") }
+
+/// What `claude -p --output-format json` says. An answer that is an error of the service is worth another try, here later or elsewhere now.
+pub fn claude_answer(out: str, err: str) -> (bool, str) {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+        let text = c.str_or("result", "")?
+        if !c.bool_or("is_error", false)? {
+            let (i, o): (u64, u64) = try { let u = c.field("usage")?; (u.u64_or("input_tokens", 0)? + u.u64_or("cache_read_input_tokens", 0)? + u.u64_or("cache_creation_input_tokens", 0)?, u.u64_or("output_tokens", 0)?) } catch { _ => (0, 0) }
+            return (true, std.json.encode<Answer>(Answer { text, session: c.str_or("session_id", "")?, tokens_in: i, tokens_out: o }))
+        }
+        if c.str_or("terminal_reason", "")? == "api_error" || text.contains("limit") { return (false, "$AGAIN$text") }
+        (false, "Claude Code: ${if text != "" { text } else { c.str_or("subtype", "it went wrong")? }}")
+    } catch { _ => (false, "Claude Code: ${tail(if err.trim() != "" { err } else { out }, 500)}") }
+}
