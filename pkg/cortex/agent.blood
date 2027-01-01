@@ -53,7 +53,7 @@ pub service Agents {
         if (s.reading || !s.saving.is_empty()) && s.since != 0 && s.now > s.since + 15_000 { forget(mut s) }
         if s.known && s.talk.asking && s.asked == s.talk.steps && !is_claude_code(s.talk.settings) { ctx.run(Outside.job_here(), SAVE, Agents.then_placed(s.asked)) }
         s.sent = []
-        if s.known {
+        if s.known && !names.is_empty() {
             let heard: Vec<str> = [key_name(k) for (k, _) in s.talk.heard.entries()]
             if names.any({ n => !heard.contains(n) }) { ctx.run(Outside.job_read(ctx.me.number), SAVE, Agents.then_more()) }
         }
@@ -124,7 +124,6 @@ pub service Agents {
         }
     }
     fn think_again(s: Mind, step: u64, mut ctx: cells.Context<Mind>) { if s.known && s.talk.asking && s.talk.steps == step && s.asked == step && !said_already(s) { think(s, mut ctx) } }
-
 
     /// Call `call` has ended. Answers `true` once that is saved: until then whoever says so has to keep it.
     fn ended(mut s: Mind, call: str, text: str, failed: bool, mut ctx: cells.Context<Mind>) -> bool {

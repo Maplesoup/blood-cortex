@@ -6,9 +6,9 @@ get() { # ADDRESS COMMIT FOLDER...: these folders as they were at that commit
   git -C "$t" config core.sparseCheckout true; for d in "$@"; do echo "/$d/"; done > "$t/.git/info/sparse-checkout"
   git -C "$t" fetch -q --depth 1 --filter=blob:none "$url" "$at"; git -C "$t" -c advice.detachedHead=false checkout -q FETCH_HEAD
   for d in "$@"; do rm -rf "./$d"; mkdir -p "$(dirname "$d")"; cp -r "$t/$d" "$d"; done; rm -rf "$t"; echo "  $* from $url"; }
-get https://github.com/Maplesoup/blood-graft e646994cf43fde813c6400a7bd18b761d2a776e8 apps/graft pkg/cells_graft pkg/graft pkg/graft_signed
-get https://github.com/Maplesoup/blood-cells 864730e676d830e1cb83cd9663d6911f723be5b5 apps/poke pkg/cells
-get https://github.com/Maplesoup/blood c28a8b6e4169957de63c942364a87f235faaaf6a std pkg/bsqlite pkg/diff pkg/git pkg/html pkg/http pkg/schedule pkg/tls pkg/verify pkg/walk
-get https://github.com/Maplesoup/blood-capsule 88e242764716752a7d984d17792a16807d14cdd5 pkg/capsule
-get https://github.com/Maplesoup/blood-helix 860f0803604f07df6d377aecba2f2fb7435038c4 pkg/helix
+get https://github.com/Maplesoup/blood-graft 77aaba1a46ec35012be7161dded60743803b7a2d apps/graft pkg/cells_graft pkg/graft pkg/graft_signed
+get https://github.com/Maplesoup/blood-cells 3158061d8f8e88e0f1f627643df11052d8f7ac3c apps/poke pkg/cells
+get https://github.com/Maplesoup/blood dfabf02d48068361f8e4a13642834324da8fdde9 std pkg/bsqlite pkg/diff pkg/git pkg/html pkg/http pkg/schedule pkg/tls pkg/verify pkg/walk
+get https://github.com/Maplesoup/blood-capsule dcc70006562f356db117fff5004700608e782a04 pkg/capsule
+get https://github.com/Maplesoup/blood-helix 855bab3c4ee7dd7d942fde6bd2e085cef4ff9d1e pkg/helix
 echo "ready"
