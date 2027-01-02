@@ -63,6 +63,7 @@ Each machine has a folder with `cortex.json`:
     graft run --at 10.0.0.2 --port 8100 --join 10.0.0.1:8100  # on another machine
     cortex say 7 "Run all tests and fix what fails"             # agent 7, in the folder of any of these machines
     cortex show 7
+    cortex stop 7
 
 With three copies, nothing begins until three machines are there.
 
@@ -105,6 +106,29 @@ commands run only as far as its settings or `"args"` permit.
 
 `sh apps/cortex/check_claude.sh` tries all this with a pretended command. [k8s](apps/cortex/k8s) has what it takes on Kubernetes: the token is a
 secret that every new pod gets, and nodes find each other and name themselves.
+
+### Helpers
+
+Claude Code's own subagents live in one step on one machine, and are gone with it. So they are switched off, and it gets tools that start agents in their place:
+
+| Tool | |
+|---|---|
+| `start` | another agent does a task, on whichever machine has a hand free |
+| `message` | says something to one while it works. A helper has this too, for its agent |
+| `check` | what one has said and done up to now |
+| `stop` | ends one |
+
+- A helper begins with the files of its agent **as they are at that moment**, whether they are in the project yet or not.
+- What it changes goes to its agent and not to the project. It is put into the agent's files when the helper is done. If both have changed the same file, that stays as the agent has it, and the agent is told
+  where the other version lies. Then all of it gets to the project at once, after the `check`.
+- The agent need not wait. It may end its answer, which frees the machine, and goes on when a helper says something or is done. If it is at work then, it hears of it after the next tool call.
+- Its turn is over once its helpers are done or stopped. Stopping an agent (`cortex stop 7`) stops them too.
+- If the machine of a helper or of its agent goes away, each goes on elsewhere by itself, and they still find each other.
+- Helpers have no helpers. Each needs a hand of a machine (`at_once`), and the subscription pays for it like for any other step.
+- What `.gitignore` names does not go along, and no more than 64 MB of changes do. They are kept with what agents have been through, and not tidied either.
+
+This needs the command `cortex` in the `PATH` of each machine. Without it, and with `"sandbox": false`, Claude Code keeps its own subagents. An agent that uses the API has the tool `helper` instead: that one
+works on the project itself, and its agent waits for it.
 
 ## Running things on another machine
 

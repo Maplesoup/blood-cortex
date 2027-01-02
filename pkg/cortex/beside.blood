@@ -94,6 +94,10 @@ pub fn tell<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.P
     let i = Input { key: "said at ${std.sys.Clock.wall().ns}", text: text.clone(), steer: true, settings: .Some(new.clone()) }
     cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_tell(agent, i), std.time.seconds(15)) is .Got(true)
 }
+/// Stops what an agent is doing, and its helpers with it. It hears what is said to it after that.
+pub fn stop<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64) -> bool needs { cells.Room, std.sys.Clock } {
+    cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_tell(agent, Input { key: "stopped at ${std.sys.Clock.wall().ns}", text: "", stop: true }), std.time.seconds(15)) is .Got(true)
+}
 /// All that an agent has been through, see [[shown]] and [[rests]]. `.None`: it can not be told.
 pub fn talk<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64) -> Option<Saved> needs { cells.Room } {
     if cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_talk(agent), std.time.seconds(15)) is .Got(s) { s.clone() } else { .None }
@@ -106,7 +110,7 @@ pub fn rests(s: Saved) -> bool { let t = talk_of(s); !t.on && t.waiting.is_empty
 pub fn shown(s: Saved) -> str {
     let t = talk_of(s)
     let (last, end) = ("", "")
-    for b in s.log { for e in b { if e is .Said { said } { last = if said.finish == .Spent { said.text.clone() } else { "" } }; if e is .Over { why } { end = why.clone() } } }
+    for b in s.log { for e in b { if e is .Said { said } { last = if said.finish == .Spent { said.text.clone() } else { "" } }; if e is .Over { why } { end = why.clone() }; if e is .Stopped { .. } { end = STOPPED.clone() } } }
     let out = ""
     for l in t.lines {
         match l {
@@ -116,6 +120,7 @@ pub fn shown(s: Saved) -> str {
         }
     }
     if t.on && last != "" { out.push("(it could not go on, and tries again: $last)\n") }
+    for h in t.helpers { out.push("(helper ${h.name} is at work)\n") }
     out.push(if t.on { "(at work, step ${t.steps})\n" } else if !t.waiting.is_empty() { "(${t.waiting.len()} still to be heard)\n" } else { "${if end != "" { "(it did not finish: $end)\n" } else { "" }}(at rest)\n" })
     out
 }

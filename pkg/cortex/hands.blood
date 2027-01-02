@@ -88,7 +88,7 @@ fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack
 fn no_longer(at: std.sync.Mutex<Vec<(cells.Id<Work>, u64, u64)>>, p: Piece) { at.with { mut v => v.retain { x => x != (p.by, p.work, p.item) } } }
 /// `arriving`: one lets files of others in at a time.
 fn carried_out<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, skill: Skill, piece: Piece, arriving: std.sync.Mutex<u64>) -> (bool, str)
-    needs { cells.Room, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+    needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
     if skill is .Claude { c } { if piece.what is .Claude { step } { return if boxed(c) { run_boxed(p, c, piece, step) } else { run_claude(c, piece, step) } } }
     if skill is .Away { machine, lends } { if piece.what is .Away { state, len, command, bring } { return run_away(p, machine, lends, piece, state, len, command, bring, arriving) } }
     perform(piece)

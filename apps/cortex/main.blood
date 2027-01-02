@@ -38,11 +38,12 @@ pub fn run(seat: graft.Seat) needs { cells.Host } {
 fn ordered(p: cells.Pool<All>, w: Vec<str>, new: cortex.Settings) -> poke.Said needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
     let n = if w.len() > 1 { std.num.parse_u64(w[1].clone()) ?? 0 } else { 0u64 }
     if w[0] == "say" && w.len() > 2 { return if cortex.tell(p, n, w[2], new) { poke.Said { text: "" } } else { poke.Said { ok: false, text: "it could not be saved\n" } } }
+    if w[0] == "stop" { return if cortex.stop(p, n) { poke.Said { text: "" } } else { poke.Said { ok: false, text: "it could not be told\n" } } }
     let .Some(s) = cortex.talk(p, n) else { return poke.Said { ok: w[0] != "rests", text: "nothing is known of agent $n\n" } }
     if w[0] == "rests" { poke.Said { ok: cortex.rests(s), text: "" } } else { poke.Said { text: cortex.shown(s) } }
 }
 
-const USAGE: str = "cortex say NUMBER TEXT     tells an agent something, which starts it if there is none\ncortex show NUMBER         what it has been through\ncortex wait NUMBER         until it has done all that it was told\n"
+const USAGE: str = "cortex say NUMBER TEXT     tells an agent something, which starts it if there is none\ncortex show NUMBER         what it has been through\ncortex stop NUMBER         what it is doing, and its helpers with it\ncortex wait NUMBER         until it has done all that it was told\n"
 
 /// What somebody is like who is spoken to for the first time.
 fn new_one(s: Setup) -> cortex.Settings {
@@ -56,7 +57,8 @@ fn new_one(s: Setup) -> cortex.Settings {
 /// Talks to agents by way of the machine in whose folder it is started: any will do.
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
-    if args.len() > 0 && args[0] == "elsewhere" { return cortex.elsewhere([a.clone() for a in args[1..args.len()]]) }
+    // For those who work in a sandbox.
+    if cortex.in_sandbox(args) is .Some(code) { return code }
     if args.len() < 2 || (args[0] == "say" && args.len() < 3) { out(USAGE); return 1 }
     if args[0] == "wait" { while !poke.ask(".cortex", ["rests", args[1].clone()], 60).ok { std.sys.Clock.sleep(std.time.millis(200)) }; return 0 }
     let r = poke.ask(".cortex", args, 60)

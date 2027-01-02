@@ -27,6 +27,7 @@ prop "a talk stays one that a model takes, hears everything once, and comes to r
         let events: Vec<Event> = match t.next() {
             .Rest => { if key == n { done = true; break }; [] }
             .Save { events } => { assert !events.is_empty(); events.clone() }
+            .Wait => []
             .Ask => { assert sound(t.lines); said += 1; [.Said { said: some_said(said) }] }
             .Run { calls } => { assert !calls.is_empty(); let c = calls[Gen.below(calls.len())].id.clone(); [.Ended { call: c, text: "did it", failed: Gen.bool() }] }
         }
@@ -59,4 +60,63 @@ fn sound(lines: Vec<Line>) -> bool {
         }
     }
     owed.is_empty()
+}
+
+fn with_helper() -> Talk {
+    let t = Talk {}
+    t.take(.Step { took: [Input { key: "a", text: "build it", settings: .Some(Settings { model: "claude-code", folder: "/f" }) }], note: "" })
+    for c in ["help-x", "help-y"] { t.take(.Helps { call: c.clone(), input: Input { key: "7/$c", text: "a part", back: 7, call: c.clone(), files: "start $c" } }) }
+    t
+}
+fn end_of(call: str) -> Input { Input { key: "end-$call", text: "the part is there", steer: true, by: call.clone(), ends: true, files: "all $call" } }
+test "a turn is not over while helpers are at work, and each says when it is done" {
+    let t = with_helper()
+    assert [h.name.clone() for h in t.helpers] == ["h1", "h2"] && t.next() == .Ask
+    // One is done while the agent still works, and it hears of it there and then.
+    assert t.hear(end_of("help-x"))
+    t.take(.Said { said: Said { text: "I go on when they are done", files: "mine", heard: [end_of("help-x")] } })
+    assert t.next() == .Wait && t.files == "mine" && t.gets.is_empty() && t.waiting.is_empty() && t.helpers.len() == 1
+    assert t.lines.any({ l => l == .User { text: "Helper h1 is done. What it says:\n\nthe part is there" } })
+    // Somebody says something meanwhile: it is not too busy for that, and waits again afterwards.
+    assert t.hear(Input { key: "b", text: "how is it going?" })
+    assert t.next() == .Save { events: [.Step { took: [Input { key: "b", text: "how is it going?" }], note: "" }] }
+    t.take(.Step { took: [Input { key: "b", text: "how is it going?" }], note: "" })
+    t.take(.Said { said: Said { text: "one is missing", files: "mine" } })
+    assert t.next() == .Wait
+    // The other one: what it has changed is there for the next step, also if that is lost and done again.
+    assert t.hear(end_of("help-y"))
+    t.take(.Step { took: [end_of("help-y")], note: "" })
+    let got = [Got { name: "h2", start: "start help-y", files: "all help-y" }]
+    assert t.gets == got
+    t.take(.Said { said: Said { finish: .Broken } })
+    assert t.gets == got && t.files == "mine"
+    t.take(.Step { took: [], note: t.lost.clone() })
+    let o = order_for_claude(t, 7)
+    assert if o.what is .Claude { step: s } { s.gets == got && s.files == "mine" && s.new.contains("Helper h2 is done") && s.new.contains("is lost") } else { false }
+    t.take(.Said { said: Said { text: "all is there" } })
+    assert t.gets.is_empty() && t.files == "" && t.next() == .Save { events: [.Over { why: "" }] }
+}
+test "who is stopped stops its helpers, hears nothing of them any more, and nothing that it was told before" {
+    let t = with_helper()
+    assert t.hear(Input { key: "b", text: "and then that" }) && t.hear(Input { key: "s", text: "", stop: true })
+    let .Save { events } = t.next() else { assert false; return }
+    for e in events { t.take(e) }
+    assert !t.on && t.stops == ["help-x", "help-y"] && t.helpers.is_empty() && t.next() == .Rest && t.ended("b") == .Some("It did not finish: it was stopped") && t.ended("a") == t.ended("b")
+    assert t.hear(end_of("help-x")) && t.next() == .Rest && sound(t.lines)
+    // It is not dead.
+    assert t.hear(Input { key: "c", text: "something else" }) && t.next() == .Save { events: [.Step { took: [Input { key: "c", text: "something else" }], note: "" }] }
+    // A helper that was stopped before it had heard what to do does not begin with it.
+    let h = Talk {}
+    h.take(.Stopped { took: [Input { key: "stop-7-help-x", text: "", back: 7, stop: true }] })
+    assert h.hear(Input { key: "7/help-x", text: "a part", back: 7, call: "help-x" }) && h.next() == .Rest
+}
+fn f(path: str, was: str, hash: str) -> Moved { Moved { path: path.clone(), was: was.clone(), now: if hash == "" { .None } else { .Some(capsule.Item { path: path.clone(), kind: 1u8, mode: 6u32, hash: hash.clone() }) } } }
+test "what has changed between two states" {
+    let (start, all): (Vec<Moved>, Vec<Moved>) = ([f("a", "", "1"), f("b", "file 6 0", "2"), f("c", "file 6 5", "")], [f("a", "", "1"), f("b", "file 6 0", "3"), f("c", "file 6 5", "5"), f("d", "file 6 7", "")])
+    // `a` is as it was at the start, `c` is there again, and of `b` and `c` it counts how they were at the start.
+    let changed: Vec<Moved> = [f("b", "file 6 2", "3"), f("c", "", "5"), f("d", "file 6 7", "")]
+    assert between(start, all) == changed
+    // Seen from the project `c` has not changed at all.
+    let whole: Vec<Moved> = [f("a", "", "1"), f("b", "file 6 0", "3"), f("d", "file 6 7", "")]
+    assert between([], all) == whole
 }

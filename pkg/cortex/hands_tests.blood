@@ -124,12 +124,12 @@ test "a step for Claude Code: what is new for the machine that knows the session
     t.take(claude_event("interrupted: gone"))
     assert t.next() == .Save { events: [.Over { why: "it was interrupted three times" }] }
 }
-fn claude_event(text: str) -> Event { match claude_said(text, true) { .Said { said } => .Said { said: said.clone() }, _ => .Over { why: "" } } }
+fn claude_event(text: str) -> Event { match claude_said([], text, true) { .Said { said } => .Said { said: said.clone() }, _ => .Over { why: "" } } }
 test "what Claude Code answers" {
     let good = claude_answer(r#"{"type":"result","is_error":false,"result":"Hello","session_id":"s1","usage":{"input_tokens":3,"cache_read_input_tokens":4,"output_tokens":2}}"#, "")
-    assert good.0 && claude_said(good.1, false) == .Said { said: Said { text: "Hello", session: "s1", tokens_in: 7, tokens_out: 2 } }
+    assert good.0 && claude_said([], good.1, false) == .Said { said: Said { text: "Hello", session: "s1", tokens_in: 7, tokens_out: 2 } }
     // As version 2.1.358 says it.
     let out = claude_answer(r#"{"session_id":"x","terminal_reason":"api_error","is_error":true,"subtype":"success","api_error":"no_credential","result":"Not logged in · Please run /login"}"#, "")
-    assert !out.0 && claude_said(out.1, true) == .Said { said: Said { text: "Not logged in · Please run /login", finish: .Spent } }
-    assert claude_said(claude_answer("", "error: unknown option").1, true) == .No { why: "Claude Code: error: unknown option" }
+    assert !out.0 && claude_said([], out.1, true) == .Said { said: Said { text: "Not logged in · Please run /login", finish: .Spent } }
+    assert claude_said([], claude_answer("", "error: unknown option").1, true) == .No { why: "Claude Code: error: unknown option" }
 }

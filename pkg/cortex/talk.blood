@@ -9,7 +9,14 @@ namespace cortex
 /// Who an agent is. `check`: a command that has to go well before what Claude Code has changed comes to the folder, such as `npm test`. `folder` is where it works, and only a machine that has it can lend it a hand there.
 @derive(bind.Pack, std.Eq, std.Show) pub struct Settings { model: str = "claude-sonnet-5-6", system: str = "", folder: str = "", check: str = "", steps: u64 = 100, tools: Vec<str> = [] }
 /// Something said to an agent. The same `key` counts once, however often it comes. `back` is the agent whose call `call` this is, which hears how it ends.
-@derive(bind.Pack, std.Eq, std.Show) pub struct Input { key: str, text: str, steer: bool = false, back: u64 = 0, call: str = "", settings: Option<Settings> = .None }
+///
+/// `by`: the helper that says this, by the call it was started with, and `ends`: with that it is done. `files`: what has changed, see `helpers.blood`: where a helper begins, and where
+/// it has ended. `stop`: whatever it is doing is over, and so is all that it has been told up to now.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Input { key: str, text: str, steer: bool = false, back: u64 = 0, call: str = "", settings: Option<Settings> = .None, by: str = "", ends: bool = false, files: str = "", stop: bool = false }
+/// A helper that is at work. It is agent `number_for(me, call)`, and its own agent calls it `name`.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Helper { call: str, name: str, input: Input }
+/// The files of a helper that is done, to be brought in: what has changed between `start` and `files`.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Got { name: str, start: str, files: str }
 
 /// The model wants tool `tool` to run, with `input` as JSON.
 @derive(bind.Pack, std.Eq, std.Show) pub struct Call { id: str, tool: str, input: str }
@@ -18,7 +25,9 @@ namespace cortex
     Broken, Spent }
 @derive(bind.Pack, std.Eq, std.Show) pub struct Said { text: str = "", calls: Vec<Call> = [], finish: Finish = .Stop, tokens_in: u64 = 0, tokens_out: u64 = 0,
     /// By which Claude Code knows this talk, on the machine where it was.
-    session: str = "" }
+    session: str = ""
+    /// What it has changed and is not in the project yet, and what it has been told meanwhile.
+    files: str = "", heard: Vec<Input> = [] }
 
 @derive(bind.Pack, std.Eq, std.Show) pub enum Event {
     /// A request goes to the model, with what it has not heard before.
@@ -27,6 +36,10 @@ namespace cortex
     /// These calls are handed out. From here on they may have been carried out.
     Began { calls: Vec<str> },
     Ended { call: str, text: str, failed: bool },
+    /// Another agent does something for it, while it goes on.
+    Helps { call: str, input: Input },
+    /// Somebody has stopped it, and nothing of this counts any more.
+    Stopped { took: Vec<Input> },
     /// The turn is over: `why` is "", or what went wrong.
     Over { why: str },
 }
@@ -54,20 +67,56 @@ namespace cortex
     cut: u64 = 0, empty: u64 = 0
     /// What the model is told if its last answer was lost.
     lost: str = ""
+    /// Who works for it, how many ever have, and by which calls those were started that are to stop.
+    helpers: Vec<Helper> = [], helped: u64 = 0, stops: Vec<str> = []
+    /// Whom it works for, by which call, and with what it began. 0: nobody.
+    parent: u64 = 0, call: str = "", start: str = ""
+    /// What it has changed and is not in the project yet, and what its helpers have.
+    files: str = "", gets: Vec<Got> = []
+    /// It was stopped before it had begun.
+    off: bool = false
     tokens_in: u64 = 0, tokens_out: u64 = 0
 }
 
 const CUT: str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
 const EMPTY: str = "Your previous response had no visible output. Continue and produce a visible response."
+const STOPPED: str = "it was stopped"
 const LAST: str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
 
 /// Something is said to it. `false` if it knows that already.
 pub fn Talk.hear(mut t: Talk, i: Input) -> bool {
     if t.heard.contains(i.key) { return false }
+    // It was stopped, or whoever says this is a helper no longer.
+    if t.off || (i.by != "" && !t.helpers.any({ h => h.call == i.by })) { t.heard.insert(i.key.clone(), "nobody needs this"); return true }
     for w in t.waiting { if w.key == i.key { return false } }
     t.waiting.push(i.clone())
     true
 }
+
+/// It knows of `i` from now on.
+fn Talk.know(mut t: Talk, i: Input) {
+    if t.steps == 0 {
+        if i.settings is .Some(s) { t.settings = s.clone() }
+        t.parent = i.back; t.call = i.call.clone(); t.start = i.files.clone()
+    }
+    t.waiting.retain { w => w.key != i.key }
+    t.heard.insert(i.key.clone(), "")
+    t.owed.push(i.clone())
+    t.lines.push(.User { text: t.words_of(i) })
+    if i.ends { t.helpers.retain { h => h.call != i.by } }
+}
+fn Talk.words_of(t: Talk, i: Input) -> str {
+    for h in t.helpers { if h.call == i.by { return "Helper ${h.name} ${if i.ends { "is done. What it says:" } else { "says:" }}\n\n${i.text}" } }
+    i.text.clone()
+}
+fn Talk.name_of(t: Talk, call: str) -> str { for h in t.helpers { if h.call == call { return h.name.clone() } }; "" }
+/// What a helper that is done has changed.
+fn Talk.got(t: Talk, i: Input) -> Option<Got> {
+    if i.ends && i.files != "" { for h in t.helpers { if h.call == i.by { return .Some(Got { name: h.name.clone(), start: h.input.files.clone(), files: i.files.clone() }) } } }
+    .None
+}
+/// After its answer was lost.
+fn Talk.still(t: Talk) -> str { if t.helpers.is_empty() { "" } else { "\n\nThese helpers of yours are still at work: ${listed([h.name.clone() for h in t.helpers])}." } }
 
 pub fn Talk.last_step(t: Talk) -> bool { t.step >= t.settings.steps }
 
@@ -75,15 +124,9 @@ pub fn Talk.last_step(t: Talk) -> bool { t.step >= t.settings.steps }
 pub fn Talk.take(mut t: Talk, e: Event) {
     match e {
         .Step { took, note } => {
-            if !t.on { t.on = true; t.step = 0; t.cut = 0; t.empty = 0 }
+            if !t.on { t.on = true; t.step = 0; t.cut = 0; t.empty = 0; t.stops = [] }
             if took.len() > 0 { t.step = 0; t.cut = 0; t.empty = 0 }
-            for i in took {
-                if i.settings is .Some(s) { if t.steps == 0 { t.settings = s.clone() } }
-                t.waiting.retain { w => w.key != i.key }
-                t.heard.insert(i.key.clone(), "")
-                t.owed.push(i.clone())
-                t.lines.push(.User { text: i.text.clone() })
-            }
+            for i in took { if t.got(i) is .Some(g) { t.gets.push(g) }; t.know(i) }
             if note != "" { t.lines.push(.User { text: note.clone() }) }
             t.asking = true; t.steps += 1; t.step += 1; t.lost = ""
         }
@@ -91,10 +134,12 @@ pub fn Talk.take(mut t: Talk, e: Event) {
             if !t.asking { return }
             t.asking = false
             t.tokens_in += said.tokens_in; t.tokens_out += said.tokens_out
-            if said.finish == .Broken { t.lost = BROKEN.clone(); t.cut += 1; return }
-            if said.finish == .Spent { t.lost = SPENT_NOTE.clone(); return }
+            if said.finish == .Broken { t.lost = "$BROKEN${t.still()}"; t.cut += 1; return }
+            if said.finish == .Spent { t.lost = "$SPENT_NOTE${t.still()}"; return }
             t.cut = if said.finish == .Length { t.cut + 1 } else { 0 }
             t.empty = if said.text.trim() == "" && said.calls.is_empty() { t.empty + 1 } else { 0 }
+            for i in said.heard { t.know(i) }
+            t.files = said.files.clone(); t.gets = []
             // An empty answer is nothing to repeat to the model, which would refuse it.
             if t.empty == 0 { t.lines.push(.Agent { said: said.clone() }) }
             for c in said.calls { t.open.push(Open { call: c.clone() }) }
@@ -109,8 +154,18 @@ pub fn Talk.take(mut t: Talk, e: Event) {
             t.lines.push(.Results { all })
             t.open = []
         }
+        .Helps { call, input } => { t.helped += 1; t.helpers.push(Helper { call: call.clone(), name: "h${t.helped}", input: input.clone() }) }
+        .Stopped { took } => {
+            if t.steps == 0 && took.any({ i => i.stop && i.back != 0 }) { t.off = true }
+            for i in took { t.waiting.retain { w => w.key != i.key }; t.heard.insert(i.key.clone(), "It did not finish: $STOPPED") }
+            t.take(.Over { why: STOPPED.clone() })
+        }
         .Over { why } => {
-            t.on = false; t.asking = false
+            t.on = false; t.asking = false; t.lost = ""; t.gets = []
+            // Nobody waits for them any more.
+            for h in t.helpers { t.stops.push(h.call.clone()) }
+            for o in t.open { if o.call.tool == "helper" && o.result is .None { t.stops.push(o.call.id.clone()) } }
+            t.helpers = []
             // No call may stay without a result, or the model refuses all that comes after.
             if !t.open.is_empty() {
                 let all: Vec<Outcome> = []
@@ -137,9 +192,12 @@ pub fn Talk.last_words(t: Talk) -> str { let out = ""; for l in t.lines { if l i
     Ask,
     /// See to these calls.
     Run { calls: Vec<Call> },
+    /// Nothing, but it is not done: its helpers are still at work.
+    Wait,
 }
 
 pub fn Talk.next(t: Talk) -> Next {
+    if t.waiting.any({ w => w.stop }) { return .Save { events: [.Stopped { took: t.waiting.clone() }] } }
     if t.asking { return .Ask }
     if !t.open.is_empty() {
         if t.on && t.last_step() { return .Save { events: [.Ended { call: o.call.id.clone(), text: "Tools are disabled on the last step.", failed: true } for o in t.open if o.result is .None] } }
@@ -158,6 +216,7 @@ pub fn Talk.next(t: Talk) -> Next {
         if t.empty > 0 { return .Save { events: [.Step { took: [], note: EMPTY.clone() }] } }
         if called { return .Save { events: [.Step { took: [], note: "" }] } }
         if t.cut > 0 { return .Save { events: [.Step { took: [], note: CUT.clone() }] } }
+        if !t.helpers.is_empty() { return if t.waiting.is_empty() { .Wait } else { .Save { events: [.Step { took: [t.waiting[0].clone()], note: "" }] } } }
         return .Save { events: [.Over { why: "" }] }
     }
     if t.waiting.is_empty() { return .Rest }

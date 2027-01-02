@@ -16,11 +16,11 @@ namespace cortex
 /// As in `capsule.Rules`; `env` as `NAME=VALUE`.
 @derive(std.Json, std.Eq) pub struct May { read: Option<Vec<str>>, cache: Option<Vec<str>>, write: Option<Vec<str>>, sites: Option<Vec<str>>, env: Option<Vec<str>>, memory: Option<u64>, processes: Option<u64>, space: Option<u64>, in_memory: Option<bool> }
 
-/// A step that it is to do for `agent`. `new` is for where session `session` is known, and `all` for anywhere else.
-@derive(bind.Pack, std.Eq, std.Show) pub struct ClaudeStep { agent: u64, new: str, all: str, session: str = "", model: str = "", system: str = "", check: str = "" }
+/// Step `step` of `agent`. `new` is for where session `session` is known, and `all` for anywhere else. `start`, `files`, `gets`, `parent` and `call` are those of its talk.
+@derive(bind.Pack, std.Eq, std.Show) pub struct ClaudeStep { agent: u64, step: u64 = 0, new: str, all: str, session: str = "", model: str = "", system: str = "", check: str = "", parent: u64 = 0, call: str = "", start: str = "", files: str = "", gets: Vec<Got> = [] }
 
 /// What it has said, on its way from the machine to the agent.
-@derive(std.Json) struct Answer { text: str, session: str, tokens_in: u64, tokens_out: u64 }
+@derive(std.Json) struct Answer { text: str, session: str, tokens_in: u64, tokens_out: u64, files: str, heard: Vec<str> }
 
 const CLAUDE_CODE: str = "claude-code"
 /// Milliseconds: how long one step may take, and how long a machine leaves it alone that has used up its share, and one where it can not be used.
@@ -48,7 +48,7 @@ pub fn order_for_claude(t: Talk, me: u64) -> Order {
     }
     let all = if t.lines.len() <= 1 { new.clone() } else { "This talk went on elsewhere until now. What was said:\n\n${told(t.lines)}\n\nGo on with what was said to you last. Whatever you did before has been done, in this folder." }
     let model = if t.settings.model.len() > CLAUDE_CODE.len() + 1 { t.settings.model[CLAUDE_CODE.len() + 1..t.settings.model.len()].clone() } else { "" }
-    Order { agent: me, call: think_call(t.steps), what: .Claude { step: ClaudeStep { agent: me, new, all, session, model, system: t.settings.system.clone(), check: t.settings.check.clone() } }, folder: t.settings.folder.clone(), needs: ["folder:${t.settings.folder}", CLAUDE_CODE.clone()], limit: CLAUDE_TAKES }
+    Order { agent: me, call: think_call(t.steps), what: .Claude { step: ClaudeStep { agent: me, step: t.steps, new, all, session, model, system: t.settings.system.clone(), check: t.settings.check.clone(), parent: t.parent, call: t.call.clone(), start: t.start.clone(), files: t.files.clone(), gets: t.gets.clone() } }, folder: t.settings.folder.clone(), needs: ["folder:${t.settings.folder}", CLAUDE_CODE.clone()], limit: CLAUDE_TAKES }
 }
 fn told(lines: Vec<Line>) -> str {
     let out = ""
@@ -59,10 +59,10 @@ fn told(lines: Vec<Line>) -> str {
     out
 }
 
-/// What the end of its order means for the agent.
-pub fn claude_said(text: str, failed: bool) -> Thought {
+/// What the end of its order means for the agent, for whom there is `waiting`.
+pub fn claude_said(waiting: Vec<Input>, text: str, failed: bool) -> Thought {
     if !failed {
-        return try { let a = std.json.decode<Answer>(text)?; .Said { said: Said { text: a.text.clone(), session: a.session.clone(), tokens_in: a.tokens_in, tokens_out: a.tokens_out } } } catch { _ => .No { why: "nonsense from the machine" } }
+        return try { let a = std.json.decode<Answer>(text)?; .Said { said: Said { text: a.text.clone(), session: a.session.clone(), tokens_in: a.tokens_in, tokens_out: a.tokens_out, files: a.files.clone(), heard: [w.clone() for w in waiting if a.heard.contains(w.key)] } } } catch { _ => .No { why: "nonsense from the machine" } }
     }
     if text.starts_with("interrupted") { return .Said { said: Said { finish: .Broken } } }
     if text.starts_with(AGAIN) { return .Said { said: Said { text: text[AGAIN.len()..text.len()].clone(), finish: .Spent } } }
@@ -88,13 +88,14 @@ fn claude_ready(c: ClaudeCode) -> bool needs { std.sys.Process } {
     try { let s = std.json.decode<SignedIn>(out.stdout)?; let how = s.authMethod ?? ""; s.loggedIn && !how.starts_with("api_key") && !how.starts_with("third_party") } catch { _ => false }
 }
 
-/// Its command for the shell. `args` unless the machine has its own.
-fn command_for(exe: str, c: ClaudeCode, s: ClaudeStep, args: Vec<str>) -> str {
+/// Its command for the shell. `args` unless the machine has its own, and `more` in any case.
+fn command_for(exe: str, c: ClaudeCode, s: ClaudeStep, args: Vec<str>, more: Vec<str>) -> str {
     let line = "${quoted(exe)} -p --output-format json"
     if s.session != "" { line.push(" --resume ${quoted(s.session)}") }
     if s.model != "" { line.push(" --model ${quoted(s.model)}") }
     if s.system != "" { line.push(" --append-system-prompt ${quoted(s.system)}") }
     for a in c.args ?? args { line.push(" ${quoted(a)}") }
+    for a in more { line.push(" ${quoted(a)}") }
     line
 }
 fn said_to(s: ClaudeStep) -> str { if s.session == "" { s.all.clone() } else { s.new.clone() } }
@@ -113,7 +114,7 @@ fn run_claude(c: ClaudeCode, p: Piece, s: ClaudeStep) -> (bool, str) needs { std
 }
 fn one_run(c: ClaudeCode, p: Piece, file: str, s: ClaudeStep) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
     try { std.sys.Fs.write(file, std.bytes.of_str(said_to(s)))? } catch { _ => return (false, "what is said to Claude Code could not be written") }
-    let line = command_for(c.program ?? "claude", c, s, ["--permission-mode", "acceptEdits"])
+    let line = command_for(c.program ?? "claude", c, s, ["--permission-mode", "acceptEdits"], [])
     let r = std.sys.command("timeout")
     r.args = ["-k", "10", "${std.num.max(p.limit / 1_000, 1)}", "/bin/sh", "-c", "${before(c)}$line < ${quoted(file)} &
 C=$$!; N=$$(ps -o ppid= -p $$PPID)
@@ -135,7 +136,7 @@ pub fn claude_answer(out: str, err: str) -> (bool, str) {
         let text = c.str_or("result", "")?
         if !c.bool_or("is_error", false)? {
             let (i, o): (u64, u64) = try { let u = c.field("usage")?; (u.u64_or("input_tokens", 0)? + u.u64_or("cache_read_input_tokens", 0)? + u.u64_or("cache_creation_input_tokens", 0)?, u.u64_or("output_tokens", 0)?) } catch { _ => (0, 0) }
-            return (true, std.json.encode<Answer>(Answer { text, session: c.str_or("session_id", "")?, tokens_in: i, tokens_out: o }))
+            return (true, std.json.encode<Answer>(Answer { text, session: c.str_or("session_id", "")?, tokens_in: i, tokens_out: o, files: "", heard: [] }))
         }
         if c.str_or("terminal_reason", "")? == "api_error" || text.contains("limit") { return (false, "$AGAIN$text") }
         (false, "Claude Code: ${if text != "" { text } else { c.str_or("subtype", "it went wrong")? }}")

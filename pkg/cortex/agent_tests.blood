@@ -136,8 +136,8 @@ prop "a piece that must not be done twice is begun once, whatever the board thin
 }
 
 /// Where talks are kept in these tests: in memory.
-struct Shelf { work: Map<u64, Vec<(u64, bool, str)>>, log: Map<u64, Vec<Vec<Event>>>, inputs: Map<u64, Vec<Input>>, busy: Vec<(u64, str)> }
-fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new(std.sync.Mutex.new(Shelf { work: Map.new(), log: Map.new(), inputs: Map.new(), busy: [] })) }
+struct Shelf { work: Map<u64, Vec<(u64, bool, str)>>, log: Map<u64, Vec<Vec<Event>>>, inputs: Map<u64, Vec<Input>>, files: Map<str, Vec<u8>>, busy: Vec<(u64, str)> }
+fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new(std.sync.Mutex.new(Shelf { work: Map.new(), log: Map.new(), inputs: Map.new(), files: Map.new(), busy: [] })) }
 layer Store.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Store {
     fn put(agent: u64, i: Input) -> bool {
         std.sync.Shared.with(all) { a => a.with { mut x =>
@@ -161,6 +161,8 @@ layer Store.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Store {
     fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let v = x.work.lookup(work) ?? []; if !v.any({ k => k.0 == item }) { v.push((item, ok, text.clone())); x.work.insert(work, v) }; true } } }
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(x.work.lookup(work) ?? []) } } }
     fn busy(agent: u64) -> Vec<(u64, Vec<str>)> { std.sync.Shared.with(all) { a => a.with { mut x => let m: Map<u64, Vec<str>> = Map.new(); for b in x.busy { if agent != 0 && b.0 != agent { continue }; let v = m.lookup(b.0) ?? []; v.push(key_name(b.1)); m.insert(b.0, v) }; [(n, v.clone()) for (n, v) in m.entries()] } } }
+    fn save(hash: str, bytes: Vec<u8>) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => x.files.insert(hash.clone(), bytes.clone()) } }; true }
+    fn load(hash: str) -> Option<Vec<u8>> { std.sync.Shared.with(all) { a => a.with { mut x => x.files.lookup(hash) } } }
     fn nudge(_agent: u64) {}
     fn home(_agent: u64) -> Option<(u64, u64)> { .Some((1, 1)) }
     fn move_to(_agent: u64, _machine: u64, _after: u64) -> bool { false }

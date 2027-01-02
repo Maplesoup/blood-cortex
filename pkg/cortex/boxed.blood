@@ -6,23 +6,27 @@ const ROUNDS: u64 = 4
 
 /// Each agent has its sessions to itself, in `.agents/sessions`: these are what a sandbox leaves behind besides the changes.
 fn run_boxed<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, c: ClaudeCode, w: Piece, step: ClaudeStep) -> (bool, str)
-    needs { cells.Room, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } {
+    needs { cells.Room, Store, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } {
     let here = std.sys.Fs.resolve(".") ?? { return (false, "there is no folder to work from") }
     let (ask, own) = ("$here/.agents/ask/${w.work}", "$here/.agents/sessions/${step.agent}")
-    try { std.sys.Fs.make_dir_all("$ask/elsewhere")?; std.sys.Fs.make_dir_all("$ask/bin")?; std.sys.Fs.make_dir_all(own)?; std.sys.Fs.write("$ask/said", [])? } catch { e => return (false, "what is said to Claude Code could not be written: $e") }
+    try { for d in ["elsewhere/help", "elsewhere/news", "elsewhere/shown"] { std.sys.Fs.make_dir_all("$ask/$d")? }; std.sys.Fs.make_dir_all("$ask/bin")?; std.sys.Fs.make_dir_all(own)?; std.sys.Fs.write("$ask/said", [])? } catch { e => return (false, "what is said to Claude Code could not be written: $e") }
     let name = "${box_prefix(c)}${w.work}"
     let s = step.clone()
     if cells.pool_ask(p, board(cells.machines(p)), Board.msg_has(ELSEWHERE.clone()), std.time.seconds(5)) is .Got(true) { s.system.push(if s.system == "" { TELL.clone() } else { "\n\n$TELL" }) }
     let over: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let told: std.sync.Mutex<Vec<Told>> = std.sync.Mutex.new([])
     let r = scope {
         let t = fork { serve(p, name, w.folder, "$ask/elsewhere", over) }
+        let u = fork { attend(p, w, s, "$ask/elsewhere", told, over) }
         let said: std.sync.Mutex<(bool, str)> = std.sync.Mutex.new((false, "the tool crashed"))
-        let _ = std.tasks.catch_trap { => let r = try { rounds(c, w, name, ask, own, s)? } catch { e => (false, "Claude Code: ${e.why}") }; said.with { mut s => s = r } }
+        let _ = std.tasks.catch_trap { => let r = try { rounds(p, c, w, name, ask, own, s, told)? } catch { e => (false, "Claude Code: ${e.why}") }; said.with { mut s => s = r } }
         over.with { mut o => o = true }
         std.tasks.Task.join_ok(move t)
+        std.tasks.Task.join_ok(move u)
         std.sync.Mutex.into_inner(move said)
     }
     let _ = std.sync.Mutex.into_inner(move over)
+    let _ = std.sync.Mutex.into_inner(move told)
     if (try capsule.find(name)) is .Ok(b) { let _ = try capsule.discard(b) }
     // Taken away by `stop_claude`: this program ends, and another machine goes on.
     let stopped = !(std.sys.Fs.exists("$ask/said") ?? false)
@@ -34,18 +38,36 @@ fn plain_name(n: str) -> str { let out = ""; for w in n.split("") { if w != "" &
 /// Those that an earlier life of this machine has left.
 fn sweep(c: ClaudeCode) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { for b in capsule.all() ?? [] { if b.name.starts_with(box_prefix(c)) { let _ = try capsule.discard(b) } } }
 
-fn rounds(c: ClaudeCode, p: Piece, name: str, ask: str, own: str, step: ClaudeStep) -> (bool, str)
-    needs { capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
-    let (rules, exe) = rules_for(c, p, ask, own)?
-    let b = capsule.open(p.folder, name, rules)?
-    ready_for_elsewhere(b, "$ask/elsewhere")?
+/// What it is to begin with besides the project: what it had changed when it last stopped, or what its agent had when it was started, and what its helpers have done since.
+fn brought(s: ClaudeStep) -> Vec<Got> { let out: Vec<Got> = []; let mine = if s.files != "" { s.files.clone() } else { s.start.clone() }; if mine != "" { out.push(Got { name: "", start: "", files: mine }) }; out.append_cloned(s.gets); out }
+
+fn rounds<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(pool: cells.Pool<M>, c: ClaudeCode, p: Piece, name: str, ask: str, own: str, step: ClaudeStep, told: std.sync.Mutex<Vec<Told>>) -> (bool, str)
+    needs { cells.Room, Store, capsule.Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
+    let (rules, exe, helped) = rules_for(c, p, ask, own, step.parent != 0)?
+    let (dir, begins) = ("$ask/elsewhere", brought(step))
+    if !helped && !begins.is_empty() { fail capsule.Refused { why: "the command `cortex` is not there, and files of other agents can not be got at without it" } }
+    for g in begins { if !bring_files(dir, g.start) || !bring_files(dir, g.files) { return (false, "interrupted: the files that it is to begin with can not be read") } }
+    let b = opened_with(p, name, rules, ask)?
     let (s, why) = (step.clone(), "")
+    let more = put_in(b, ask, begins)?
+    s.new.push(more); s.all.push(more)
     for _ in 0..ROUNDS {
-        let r = step_in(b, c, exe, ask, own, s)?
-        if unknown(s, r) { s.session = ""; r = step_in(b, c, exe, ask, own, s)? }
+        let r = step_in(b, c, exe, ask, own, s, helped)?
+        if unknown(s, r) { s.session = ""; r = step_in(b, c, exe, ask, own, s, helped)? }
         if !r.0 || !(std.sys.Fs.exists("$ask/said") ?? false) { return r }
         let a = std.json.decode<Answer>(r.1) catch { _ => return (false, "nonsense from Claude Code") }
         s.session = a.session.clone()
+        let heard = shown_in(dir, told)
+        a.heard = [h.key.clone() for h in heard]
+        let left = if helped { has_helpers(pool, p, step, heard) ?? { return (false, "interrupted: its agent is not there") } } else { false }
+        if left || step.parent != 0 {
+            // It is not done, or this is for its agent: so it goes to nobody else.
+            let o = capsule.run(b, "${quoted("$ask/bin/cortex")} files out ${quoted(step.start)}")?
+            if !o.ok() { return (false, "Claude Code: what it has changed could not be kept: ${o.text.trim()}") }
+            a.files = o.text.trim().clone()
+            if !keep_files(dir, a.files) { return (false, "interrupted: what it has changed could not be kept") }
+            return (true, std.json.encode<Answer>(a))
+        }
         let done = try capsule.apply(b, if s.check == "" { "true" } else { s.check }, [])
         match move done {
             .Ok(x) => { a.text.push(changed(x)); return (true, std.json.encode<Answer>(a)) }
@@ -57,9 +79,10 @@ fn rounds(c: ClaudeCode, p: Piece, name: str, ask: str, own: str, step: ClaudeSt
                         // On the folder as it is now, or it would never fit.
                         let was = cut_short(capsule.shown(b, capsule.changes(b)?)?)
                         capsule.discard(b)?
-                        b = capsule.open(p.folder, name, rules)?
-                        ready_for_elsewhere(b, "$ask/elsewhere")?
-                        s.new = "While you were at it, somebody else changed the same files. The project is now as they left it, without your changes. Look at what they did, do yours again so that both fit, and answer again.\n\n$why\n\nYour changes were:\n\n$was"
+                        b = opened_with(p, name, rules, ask)?
+                        let again = begins.clone()
+                        for h in heard { if h.got is .Some(g) { again.push(g.clone()) } }
+                        s.new = "While you were at it, somebody else changed the same files. The project is now as they left it, without your changes. Look at what they did, do yours again so that both fit, and answer again.\n\n$why\n\nYour changes were:\n\n$was${put_in(b, ask, again)?}"
                     }
                     _ => fail e
                 }
@@ -69,6 +92,22 @@ fn rounds(c: ClaudeCode, p: Piece, name: str, ask: str, own: str, step: ClaudeSt
     let was = tail(capsule.shown(b, capsule.changes(b)?)?, 6_000)
     (false, "Claude Code: its changes were not applied, after $ROUNDS tries. $why\n\nThey were:\n\n$was")
 }
+fn opened_with(p: Piece, name: str, rules: capsule.Rules, ask: str) -> capsule.Box needs { std.sys.Fs, std.sys.Random } fails { capsule.Refused } {
+    let b = capsule.open(p.folder, name, rules)?
+    ready_for_elsewhere(b, "$ask/elsewhere")?
+    b
+}
+/// Puts these files in, and says what there is to say about it.
+fn put_in(b: capsule.Box, ask: str, all: Vec<Got>) -> str
+    needs { capsule.Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
+    let out = ""
+    for g in all {
+        let r = capsule.run(b, "${quoted("$ask/bin/cortex")} files in ${quoted(g.name)} ${quoted(g.start)} ${quoted(g.files)}")?
+        if !r.ok() { fail capsule.Refused { why: "files of other agents could not be put in: ${r.text.trim()}" } }
+        if r.text.trim() != "" { out.push("\n\n${if g.name == "" { "" } else { "From ${g.name}: " }}${r.text.trim()}") }
+    }
+    out
+}
 /// For people, and for whoever goes on elsewhere.
 fn changed(x: capsule.Applied) -> str {
     if x.done.is_empty() { return "" }
@@ -77,17 +116,19 @@ fn changed(x: capsule.Applied) -> str {
     out
 }
 
-fn rules_for(c: ClaudeCode, p: Piece, ask: str, own: str) -> (capsule.Rules, str) needs { std.sys.Fs } fails { capsule.Refused } {
+/// `helps`: this is for a helper. Besides the rules, where its command is, and whether it can have helpers and be one.
+fn rules_for(c: ClaudeCode, p: Piece, ask: str, own: str, helps: bool) -> (capsule.Rules, str, bool) needs { std.sys.Fs } fails { capsule.Refused } {
     let r = capsule.Rules { seconds: std.num.max(p.limit / 1_000, 1), read: [ask.clone()], write: [own.clone()], sites: ["api.anthropic.com"] }
     if c.may is .Some(m) { allowed(mut r, m) }
-    elsewhere_in(mut r, ask, p.folder, c.leave ?? [])?
+    if helps { r.env.push(("CORTEX_HELPER", "1")) }
+    let helped = elsewhere_in(mut r, ask, p.folder, c.leave ?? [])?
     if c.token is .Some(t) { r.read.push(t.clone()) } else if capsule.setting("CLAUDE_CODE_OAUTH_TOKEN") is .Some(t) { r.env.push(("CLAUDE_CODE_OAUTH_TOKEN", t.clone())) }
     // Where it is by its own name: what leads there is not in the sandbox.
     let said = c.program ?? "claude"
     let exe = if said.contains("/") { std.sys.Fs.resolve(said) ?? "" } else { on_path(said) }
     if exe == "" { fail capsule.Refused { why: "`$said` is not there" } }
     if !exe.starts_with("/usr/") && !exe.starts_with("/opt/") { r.read.push(exe[0..exe.rfind("/") ?? 0].clone()) }
-    (r, exe)
+    (r, exe, helped)
 }
 
 fn allowed(mut r: capsule.Rules, m: May) {
@@ -98,13 +139,13 @@ fn allowed(mut r: capsule.Rules, m: May) {
 /// Where a command of that name really is, or "".
 fn on_path(name: str) -> str needs { std.sys.Fs } { for d in (capsule.setting("PATH") ?? "").split(":") { if d != "" && (std.sys.Fs.exists("$d/$name") ?? false) { return std.sys.Fs.resolve("$d/$name") ?? "" } }; "" }
 
-fn step_in(b: capsule.Box, c: ClaudeCode, exe: str, ask: str, own: str, s: ClaudeStep) -> (bool, str)
+fn step_in(b: capsule.Box, c: ClaudeCode, exe: str, ask: str, own: str, s: ClaudeStep, helped: bool) -> (bool, str)
     needs { capsule.Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { capsule.Refused } {
     // In place, as whoever takes it away wants this to end.
     if !(std.sys.Fs.exists("$ask/said") ?? false) { return (false, "interrupted: the machine stopped") }
     try { std.sys.Fs.write("$ask/said", std.bytes.of_str(said_to(s)))? } catch { e => fail capsule.Refused { why: "what is said to it could not be written: $e" } }
     // It may do all here: that is what the sandbox is for.
-    let line = command_for(exe, c, s, ["--dangerously-skip-permissions"])
+    let line = command_for(exe, c, s, ["--dangerously-skip-permissions"], if helped { flags_for_helpers(ask) } else { [] })
     let r = capsule.run(b, "${before(c)}export CLAUDE_CONFIG_DIR=${quoted(own)} IS_SANDBOX=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 $line < ${quoted(ask)}/said > /tmp/.said 2> /tmp/.err &
 C=$$!

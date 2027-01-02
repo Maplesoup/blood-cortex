@@ -1,0 +1,329 @@
+/// Helpers of an agent that thinks with Claude Code. Its own subagents are switched off, and it gets tools in their place that start agents like any other: on
+/// whichever machine has a hand free, and there as long as they are needed, whatever becomes of the machine. They are spoken to, asked how far they are, and stopped.
+///
+/// A helper begins with the files of its agent as they are at that moment, and nothing that it changes goes to the project: when it is done that goes to its agent,
+/// where it is put in. What both have changed is left as it is, and the agent is told where the other version lies. So the project gets all of it at once, from
+/// one who knows that it fits, and after the check.
+///
+/// The turn of an agent is not over while it has helpers. Once it has nothing left to do it ends its step, which costs nothing, and is woken by what they say.
+///
+/// How it goes: in the sandbox there is the command `cortex`, which is the server of these tools (`helpers`), looks for news after each tool call (`heard`), and
+/// gets files in and out (`files`). It leaves its requests in a folder that it shares with the machine, where `attend` sees to them.
+namespace cortex
+
+/// Calls that begin like this are for a helper of this kind.
+const HELP: str = "help-"
+const FOR_HELPERS: str = "You are a helper of another agent. You see its files as they were when it asked for you, and what you change goes to it once you are done: not to the project, and to nobody before that. Whatever you say last is all that it hears from you, so end with what it needs to know. Your task:"
+/// Bytes that may have changed.
+const MOST_CHANGED: u64 = 67_108_864
+
+/// One thing that has changed: what was there, see [[print_of]], and what is there now.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Moved { path: str, was: str, now: Option<capsule.Item> }
+
+/// The same for the same thing, whenever it was written. "": nothing.
+fn print_of(i: Option<capsule.Item>) -> str { match i { .None => "", .Some(x) => if x.is_file() { "file ${x.mode} ${x.hash}" } else if x.to != "" { "link ${x.to}" } else { "folder" } } }
+/// What has changed from `start` to `all`, where both say how the project was before.
+fn between(start: Vec<Moved>, all: Vec<Moved>) -> Vec<Moved> {
+    let had: Map<str, str> = Map.new()
+    for m in start { had.insert(m.path.clone(), print_of(m.now)) }
+    let out: Vec<Moved> = []
+    for m in all { let was = had.lookup(m.path) ?? m.was; if was != print_of(m.now) { out.push(Moved { path: m.path.clone(), was, now: m.now.clone() }) } }
+    out
+}
+
+// ---- In the sandbox ----
+
+@derive(bind.Pack, std.Eq, std.Show) pub enum Wish { Start { task: str, files: str }, Message { to: str, text: str }, Check { helper: str }, Stop { helper: str } }
+
+/// What is at `path` now.
+fn there(folder: str, path: str) -> Option<capsule.Item> needs { std.sys.Fs } {
+    let s = std.sys.Fs.lstat("$folder/$path") catch { _ => return .None }
+    if s.kind == .Dir { return .Some(capsule.Item { path: path.clone(), kind: 2u8 }) }
+    if s.kind == .Symlink { return .Some(capsule.Item { path: path.clone(), kind: 3u8, to: std.sys.Fs.read_link("$folder/$path") ?? "" }) }
+    let b = std.sys.Fs.read("$folder/$path") catch { _ => return .None }
+    .Some(capsule.Item { path: path.clone(), kind: 1u8, mode: (s.mode & 0o777u16).to_u32(), len: b.len(), hash: capsule.hash_of(b.view_of()) })
+}
+/// Writes down what has changed, and for the paths in `start` in any case what is there, and says under which hash.
+fn files_out(dir: str, folder: str, start: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { capsule.Refused, std.sys.IoError } {
+    let now = look_now(dir, folder)?
+    let base = capsule.items_in((std.sys.Fs.read("$dir/base") ?? []).view_of()) ?? []
+    let (was, is): (Map<str, capsule.Item>, Map<str, capsule.Item>) = (Map.new(), Map.new())
+    for i in base { was.insert(i.path.clone(), i.clone()) }
+    for i in now { is.insert(i.path.clone(), i.clone()) }
+    let paths: Vec<str> = [p.clone() for (p, _) in capsule.since(folder, base, now)]
+    let listed: Map<str, bool> = Map.new()
+    for p in paths { listed.insert(p.clone(), true) }
+    for m in list_in(dir, start) { if !listed.contains(m.path) { paths.push(m.path.clone()) } }
+    paths.sort()
+    let all = [Moved { path: p.clone(), was: print_of(was.lookup(p)), now: is.lookup(p) } for p in paths]
+    let size: u64 = 0
+    for m in all {
+        if m.now is .Some(i) { if i.is_file() {
+            size += i.len
+            if size > MOST_CHANGED { fail capsule.Refused { why: "more than ${MOST_CHANGED >> 20} MB have changed that `.gitignore` does not name" } }
+            if !(std.sys.Fs.exists("$dir/${i.hash}") ?? false) { std.sys.Fs.write_atomic("$dir/${i.hash}", std.sys.Fs.read("$folder/${i.path}")?)? }
+        } }
+    }
+    let bytes = packed(all)
+    let hash = capsule.hash_of(bytes.view_of())
+    std.sys.Fs.write_atomic("$dir/$hash", bytes)?
+    hash
+}
+fn list_in(dir: str, hash: str) -> Vec<Moved> needs { std.sys.Fs } { if hash == "" { [] } else { in_file<Vec<Moved>>("$dir/$hash") ?? [] } }
+/// Puts in what has changed from `g.start` to `g.files`, where nobody else has changed the same, and says what became of it. `g.name` "": its own, from before.
+fn files_in(dir: str, folder: str, g: Got) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = between(list_in(dir, g.start), list_in(dir, g.files))
+    let aside = "$dir/theirs/${if g.name == "" { "mine" } else { g.name }}"
+    let (did, not): (Vec<str>, Vec<str>) = ([], [])
+    // What is gone first, and the deepest before what it lies in.
+    for k in 0..all.len() {
+        let m = all[all.len() - 1 - k]
+        if m.now is .Some(_) { continue }
+        let is = print_of(there(folder, m.path))
+        if is == "" { continue }
+        if is != m.was { not.push("${m.path} (removed)"); continue }
+        // A folder in which there is something new stays.
+        if is == "folder" { let _ = try std.sys.Fs.remove("$folder/${m.path}") } else { std.sys.Fs.remove("$folder/${m.path}")?; did.push("${m.path} (removed)") }
+    }
+    for m in all {
+        let .Some(i) = m.now else { continue }
+        let is = print_of(there(folder, m.path))
+        if is == print_of(m.now) { continue }
+        if is == m.was { put_one(dir, folder, i)?; if is != "folder" { did.push(m.path.clone()) } } else { put_one(dir, aside, i)?; not.push(m.path.clone()) }
+    }
+    let out = ""
+    if g.name != "" { out.push(if did.is_empty() && not.is_empty() { "It has changed no files." } else if did.is_empty() { "" } else { "What it has changed is in your files now: ${some_of(did)}." }) }
+    if !not.is_empty() {
+        out.push(if g.name == "" { "Somebody else has changed some of the files that you had changed. These are as they left them: ${some_of(not)}. How you had them is in `$aside`. Bring both together." }
+            else { " You have changed some of the same files. These are as you left them: ${some_of(not)}. How ${g.name} has them is in `$aside`. Bring both together." })
+    }
+    out.trim().clone()
+}
+fn some_of(all: Vec<str>) -> str { if all.len() <= 30 { listed(all) } else { "${listed(all[0..30].to_vec())} and ${all.len() - 30} more" } }
+
+/// What the command `cortex` does for somebody who is in a sandbox. `.None`: this is for somebody else.
+pub fn in_sandbox(args: Vec<str>) -> Option<u8> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || !(args[0] == "elsewhere" || args[0] == "helpers" || args[0] == "heard" || args[0] == "files") { return .None }
+    let (dir, folder) = (capsule.setting("ELSEWHERE") ?? "", capsule.setting("ELSEWHERE_FOLDER") ?? "")
+    if dir == "" || folder == "" { std.sys.Stdio.eprintln("cortex ${args[0]}: this is for the sandbox of an agent"); return .Some(1) }
+    if args[0] == "elsewhere" { return .Some(elsewhere(dir, folder, [a.clone() for a in args[1..args.len()]])) }
+    if args[0] == "helpers" { server(dir, folder); return .Some(0) }
+    try {
+        let out = if args[0] == "heard" { heard(dir, folder)? } else if args.len() == 3 && args[1] == "out" { files_out(dir, folder, args[2])? }
+            else if args.len() == 5 && args[1] == "in" { files_in(dir, folder, Got { name: args[2].clone(), start: args[3].clone(), files: args[4].clone() })? } else { "" }
+        let _ = try std.sys.Stdio.write_out(out)
+        return .Some(0)
+    } catch { capsule.Refused { why, .. } => std.sys.Stdio.eprintln(why), std.sys.IoError { kind, path, .. } => std.sys.Stdio.eprintln("$path: $kind") }
+    .Some(1)
+}
+/// What has been said to the agent since it was last asked, as Claude Code wants to hear it after a tool call. Each is told once, however many ask at a time.
+fn heard(dir: str, folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list("$dir/news") ?? [] if !e.name.starts_with(".")]
+    names.sort()
+    let all = ""
+    for n in names {
+        if (try std.sys.Fs.rename("$dir/news/$n", "$dir/shown/$n")) is .Err(_) { continue }
+        let h = in_file<Heard>("$dir/shown/$n") ?? { continue }
+        if all != "" { all.push("\n\n") }
+        all.push(h.text)
+        if h.got is .Some(g) { all.push("\n\n"); all.push(files_in(dir, folder, g)?) }
+    }
+    if all == "" { "" } else { "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":${js(all)}}}" }
+}
+
+const START: str = "Starts a helper: another agent that does a task of its own while you go on. It may be on another machine. It begins with your files as they are now, and what it changes is put into your files when it is done, so give helpers that work at the same time different files. It knows nothing but the task: say all that matters. Answers at once. You need not wait or ask: whatever it says reaches you by itself, and if there is nothing else for you to do, end your answer. You are called again when a helper is done."
+/// What the one in the sandbox may ask for: a tool, what it says of itself, and its texts.
+fn tools_here(helps: bool) -> Vec<(str, str, Vec<(str, str)>)> {
+    if helps { return [("message", "Says something to another agent, which hears it after what it is doing just now. What you say last goes to the agent that you work for anyway, so this is for what can not wait.", [("to", "`parent`, which is the agent that you work for, or the number of an agent"), ("text", "what to say")])] }
+    [
+        ("start", START, [("task", "what it is to do, and what it is to answer with")])
+        ("message", "Says something to a helper, which hears it after what it is doing just now.", [("to", "what the helper is called, such as `h1`, or the number of an agent"), ("text", "what to say")])
+        ("check", "Shows what a helper has said and done up to now.", [("helper", "what it is called, such as `h1`")])
+        ("stop", "Stops a helper. What it has changed does not get to you.", [("helper", "what it is called, such as `h1`")])
+    ]
+}
+/// The tools above for Claude Code, by the Model Context Protocol: a line of JSON for each message, both ways.
+fn server(dir: str, folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let helps = capsule.setting("CORTEX_HELPER") is .Some(_)
+    let got = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < got.len() && got.view_of()[end] != 10u8 { end += 1 }
+        if end == got.len() {
+            let rest = got.view_of()[at..end].to_vec()
+            got.clear(); got.push_bytes(rest.view_of())
+            at = 0
+            if (std.sys.Stdio.read_in(mut got) ?? 0) == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(got.view_of()[at..end])
+        at = end + 1
+        let a = answer_to(dir, folder, helps, line)
+        if a != "" { if (try std.sys.Stdio.write_out("$a\n")) is .Err(_) { return } }
+    }
+}
+fn commas(all: Vec<str>) -> str { let out = ""; for i in 0..all.len() { if i > 0 { out.push(",") }; out.push(all[i]) }; out }
+fn answer_to(dir: str, folder: str, helps: bool, line: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let (id, method, c) = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        // Only what has an `id` wants an answer.
+        (std.text.from_utf8_lossy(c.field("id")?.raw()?), c.field("method")?.as_str()?, c)
+    } catch { _ => return "" }
+    let result = match method {
+        "initialize" => {
+            let v = try { c.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "2025-06-18" }
+            "{\"protocolVersion\":${js(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"helpers\",\"version\":\"1\"}}"
+        }
+        "ping" => "{}"
+        "tools/list" => {
+            let all: Vec<str> = []
+            for (name, about, takes) in tools_here(helps) {
+                let (props, must): (Vec<str>, Vec<str>) = ([], [])
+                for (k, v) in takes { props.push("${js(k)}:{\"type\":\"string\",\"description\":${js(v)}}"); must.push(js(k)) }
+                all.push("{\"name\":${js(name)},\"description\":${js(about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{${commas(props)}},\"required\":[${commas(must)}]}}")
+            }
+            "{\"tools\":[${commas(all)}]}"
+        }
+        "tools/call" => {
+            let (ok, text) = try {
+                let p = c.field("params")?
+                let name = p.field("name")?.as_str()?
+                let a = p.field("arguments")?
+                if !tools_here(helps).any({ t => t.0 == name }) { (false, "There is no tool `$name`") } else {
+                    wished(dir, match name {
+                        "start" => { let task = a.field("task")?.as_str()?; .Start { task, files: files_out(dir, folder, "")? } }
+                        "message" => .Message { to: a.field("to")?.as_str()?, text: a.field("text")?.as_str()? }
+                        "check" => .Check { helper: a.field("helper")?.as_str()? }
+                        _ => .Stop { helper: a.field("helper")?.as_str()? }
+                    })
+                }
+            } catch { capsule.Refused { why, .. } => (false, why.clone()), std.sys.IoError { kind, path, .. } => (false, "$path: $kind"), _ => (false, "These arguments do not fit the tool") }
+            "{\"content\":[{\"type\":\"text\",\"text\":${js(text)}}],\"isError\":${!ok}}"
+        }
+        _ => return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"no such method\"}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+/// Has the machine see to it, and waits for what it says.
+fn wished(dir: str, w: Wish) -> (bool, str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let id = ""
+    for b in std.sys.Random.bytes(8) ?? [] { id.push("${b.to_u64() + 100}") }
+    try { std.sys.Fs.write_atomic("$dir/help/$id.wish", packed(w))? } catch { e => return (false, "it could not be asked for: $e") }
+    loop {
+        if in_file<(bool, str)>("$dir/help/$id.said") is .Some(x) { let _ = try std.sys.Fs.remove("$dir/help/$id.said"); return x }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+// ---- On the machine that the sandbox is on ----
+
+/// What Claude Code is told on its command line, so that it has these tools and not its own. `ask` as in `elsewhere_in`.
+fn flags_for_helpers(ask: str) -> Vec<str> {
+    [
+        "--disallowedTools=Agent,Workflow,ListAgents"
+        "--mcp-config={\"mcpServers\":{\"helpers\":{\"command\":${js("$ask/bin/cortex")},\"args\":[\"helpers\"],\"alwaysLoad\":true}}}"
+        "--settings={\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":${js("$ask/bin/heard")}}]}]}}"
+    ]
+}
+/// Keeps what has changed, and all contents that are named in it. What is in `dir` may be anything: only what is what it is called is kept.
+fn keep_files(dir: str, hash: str) -> bool needs { Store, std.sys.Fs } {
+    if !keep_one(dir, hash) { return false }
+    for m in list_in(dir, hash) { if m.now is .Some(i) { if i.is_file() && !keep_one(dir, i.hash) { return false } } }
+    true
+}
+fn keep_one(dir: str, hash: str) -> bool needs { Store, std.sys.Fs } {
+    if hash.contains("/") { return false }
+    let b = std.sys.Fs.read("$dir/$hash") catch { _ => return false }
+    capsule.hash_of(b.view_of()) == hash && Store.save(hash, b)
+}
+/// The same the other way round.
+fn bring_files(dir: str, hash: str) -> bool needs { Store, std.sys.Fs } {
+    if hash == "" { return true }
+    if !bring_one(dir, hash) { return false }
+    for m in list_in(dir, hash) { if m.now is .Some(i) { if i.is_file() && !bring_one(dir, i.hash) { return false } } }
+    true
+}
+fn bring_one(dir: str, hash: str) -> bool needs { Store, std.sys.Fs } {
+    if hash.contains("/") { return false }
+    if std.sys.Fs.exists("$dir/$hash") ?? false { return true }
+    let b = Store.load(hash) ?? { return false }
+    try { std.sys.Fs.write_atomic("$dir/$hash", b)?; true } catch { _ => false }
+}
+
+/// Something that the one in the sandbox could hear while it works: under which name it lies there.
+struct Told { name: str, heard: Heard }
+
+/// Sees to what is wished for in `dir`, and to the news, until `over`. Ends the step of piece `w` if nobody waits for it any more.
+fn attend<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, w: Piece, s: ClaudeStep, dir: str, told: std.sync.Mutex<Vec<Told>>, over: std.sync.Mutex<bool>) needs { cells.Room, Store, std.sys.Fs, std.sys.Clock } {
+    let me = Agents.at(w.by.machine(), s.agent)
+    let starting: Vec<(str, str, str)> = []
+    let asked: u64 = 0
+    while !(over.with { mut o => o }) && !cells.pool_over(p) {
+        for e in std.sys.Fs.list("$dir/help") ?? [] {
+            if !e.name.ends_with(".wish") { continue }
+            let id = e.name[0..e.name.len() - 5].clone()
+            let x = in_file<Wish>("$dir/help/${e.name}")
+            let _ = try std.sys.Fs.remove("$dir/help/${e.name}")
+            if x is .Some(.Start { task, files }) { if keep_files(dir, files) { starting.push((id, task.clone(), files.clone())) } else { say_there(dir, id, (false, "its files could not be kept: try again")) }; continue }
+            say_there(dir, id, if x is .Some(y) { granted(p, me, s, id, y) } else { (false, "nonsense") })
+        }
+        starting.retain { x =>
+            let r = cells.pool_ask(p, me, Agents.msg_take_on(s.step, x.0.clone(), x.1.clone(), x.2.clone()), std.time.seconds(5))
+            if r is .Got(.Some(text)) { say_there(dir, x.0, if text == "" { (false, "no helper can be started now") } else { (true, text.clone()) }); false } else { true }
+        }
+        let now = now_ms()
+        if now - asked > 1_000 {
+            asked = now
+            match cells.pool_ask(p, me, Agents.msg_news(s.step), std.time.seconds(5)) {
+                .Got(.Over) => { stop_claude(w.work); return }
+                .Got(.Some { all }) => for h in all {
+                    if told.with({ mut t => t.any({ x => x.heard.key == h.key }) }) { continue }
+                    if h.got is .Some(g) { if !bring_files(dir, g.start) || !bring_files(dir, g.files) { continue } }
+                    let name = "${padded(told.with { mut t => t.len() })}-${key_name(h.key)}"
+                    if (try std.sys.Fs.write_atomic("$dir/news/$name", packed(h))) is .Ok(_) { told.with { mut t => t.push(Told { name: name.clone(), heard: h.clone() }) } }
+                }
+                _ => ()
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+fn say_there(dir: str, id: str, x: (bool, str)) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic("$dir/help/$id.said", packed(x)) }
+
+fn granted<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, me: cells.Id<Mind>, s: ClaudeStep, id: str, w: Wish) -> (bool, str) needs { cells.Room, Store } {
+    let family: Vec<(str, str)> = match cells.pool_ask(p, me, Agents.msg_helpers(), std.time.seconds(5)) { .Got(.Some(f)) => f.clone(), _ => return (false, "your helpers can not be told now: try again") }
+    let who = match w { .Message { to, .. } => to.clone(), .Check { helper } | .Stop { helper } => helper.clone(), .Start { .. } => return (false, "nonsense") }
+    let call = ""
+    for (n, c) in family { if n == who { call = c.clone() } }
+    let n = number_for(s.agent, call)
+    let key = "say-${s.agent}-$id"
+    if w is .Message { text, .. } {
+        let (to, i) = if who == "parent" && s.parent != 0 { (s.parent, Input { key, text: text.clone(), steer: true, by: s.call.clone() }) }
+            else if call != "" { (n, Input { key, text: "The agent that you work for says:\n\n$text", steer: true }) }
+            else { (std.num.parse_u64(who) ?? 0, Input { key, text: "Agent ${s.agent} says:\n\n$text", steer: true }) }
+        // Nobody is started by being spoken to.
+        if to == 0 || to == s.agent || (call == "" && (Store.read(to) ?? Saved {}).log.is_empty()) { return (false, "there is no `$who`. ${with_helpers(family)}") }
+        return if Store.put(to, i) { (true, "It is sure to hear that.") } else { (false, "it could not be told: try again") }
+    }
+    if call == "" { return (false, "there is no helper `$who` at work. ${with_helpers(family)}") }
+    if w is .Stop { .. } { return if Store.put(n, Input { key: "stop-$id", text: "", back: s.agent, stop: true }) { (true, "It is being stopped. You hear when it has.") } else { (false, "it could not be told: try again") } }
+    let .Some(x) = Store.read(n) else { return (false, "that can not be told now: try again") }
+    (true, "${if x.log.is_empty() { "$who has yet to begin: it waits for a machine that has a hand free.\n" } else { tail(shown(x), 4_000) }}\nYou hear when it is done. If there is nothing else for you to do, end your answer.")
+}
+fn with_helpers(f: Vec<(str, str)>) -> str { if f.is_empty() { "You have no helpers at work" } else { "At work are: ${listed([n.clone() for (n, _) in f])}" } }
+
+/// What those in the sandbox have heard: the names of what was shown to them.
+fn shown_in(dir: str, told: std.sync.Mutex<Vec<Told>>) -> Vec<Heard> needs { std.sys.Fs } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("$dir/shown") ?? []]
+    told.with { mut t => [x.heard.clone() for x in t if names.contains(x.name)] }
+}
+/// Whether it has helpers that are still at work, as far as whoever has `heard` this knows. Its agent hears only with the answer that some are done. `.None`: that can not be told.
+fn has_helpers<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, w: Piece, s: ClaudeStep, heard: Vec<Heard>) -> Option<bool> needs { cells.Room, std.sys.Clock } {
+    for _ in 0..30 {
+        if cells.pool_ask(p, Agents.at(w.by.machine(), s.agent), Agents.msg_helpers(), std.time.seconds(5)) is .Got(.Some(f)) { return .Some(f.any({ x => !heard.any({ h => h.done == x.0 }) })) }
+        if cells.pool_over(p) { return .None }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    .None
+}

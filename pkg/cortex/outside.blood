@@ -4,6 +4,8 @@ namespace cortex
 @derive(bind.Pack, std.Eq, std.Show) pub struct Saved { log: Vec<Vec<Event>> = [], inputs: Vec<Input> = [] }
 /// `Other`: there is another entry with that number, from an earlier life of the same agent.
 @derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Wrote { Ok, Other, No }
+/// What came of something that an agent had been told, and what has changed by it: see [[Input]].
+@derive(bind.Pack, std.Eq, std.Show) pub struct End { key: str, text: str, files: str }
 @derive(cells.Jobs)
 pub shareable service Outside {
     fn put(agent: u64, i: Input) -> bool
@@ -12,7 +14,7 @@ pub shareable service Outside {
     fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote
     fn read(agent: u64) -> Option<Saved>
     /// These have been dealt with, and how that ended. Once all have, nobody needs to wake it any more.
-    fn settle(agent: u64, ended: Vec<(str, str)>) -> bool
+    fn settle(agent: u64, ended: Vec<End>) -> bool
     /// How piece `item` of `work` ended, and all that is known of `work`: so that nothing that is done is done again.
     fn keep(work: u64, item: u64, ok: bool, text: str) -> bool
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>>
@@ -31,6 +33,9 @@ pub shareable service Store {
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>>
     /// The agents that still have something to do, and the names, see [[key_name]], of what they have been told and not dealt with. Only of `agent` if that is not 0.
     fn busy(agent: u64) -> Vec<(u64, Vec<str>)>
+    /// Contents by their hash: what has changed and is not in the project yet.
+    fn save(hash: str, bytes: Vec<u8>) -> bool
+    fn load(hash: str) -> Option<Vec<u8>>
     /// Has the agent look soon at what there is for it. It would by itself, a little later.
     fn nudge(agent: u64)
     /// On which machine the agent lives, and how many it has lived on. `.None`: that can not be told.
@@ -47,15 +52,16 @@ pub layer Outside.Live(place: u64): Outside needs { Store } {
     }
     fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote { Store.append(agent, seq, events) }
     fn read(agent: u64) -> Option<Saved> { Store.read(agent) }
-    fn settle(agent: u64, ended: Vec<(str, str)>) -> bool {
+    fn settle(agent: u64, ended: Vec<End>) -> bool {
         // What another agent asked for has its number before a `/`, and that one finds here what came of it.
-        for (key, end) in ended {
-            let i = key.find("/") ?? { continue }
-            if !Store.keep(number_for(0, key), 0, true, end) { return false }
-            let from = std.num.parse_u64(key[0..i].clone()) ?? 0
+        for e in ended {
+            let i = e.key.find("/") ?? { continue }
+            let (from, call) = (std.num.parse_u64(e.key[0..i].clone()) ?? 0, e.key[i + 1..e.key.len()].clone())
+            if call.starts_with(HELP) { if !Store.put(from, Input { key: "end-$call", text: e.text.clone(), steer: true, by: call, ends: true, files: e.files.clone() }) { return false }; continue }
+            if !Store.keep(number_for(0, e.key), 0, true, e.text) { return false }
             if from != 0 { Store.nudge(from) }
         }
-        Store.settle(agent, [k.clone() for (k, _) in ended])
+        Store.settle(agent, [e.key.clone() for e in ended])
     }
     fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { Store.keep(work, item, ok, text) }
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { Store.kept(work) }
@@ -63,8 +69,8 @@ pub layer Outside.Live(place: u64): Outside needs { Store } {
 }
 
 /// In the records of [helix](../helix), which are there as long as most of the machines that keep them are: `agents/log/7/00000003` is entry 3 of agent 7,
-/// `agents/in/7/..` what has been said to it, `agents/busy/7/..` that this has not been dealt with, `agents/work/..` how pieces of work ended, and `agents/home/7/..` on
-/// which machines it has lived. Each is written once and never changed: of two who write the same one hears of it. `bell` gets the agents that should be woken.
+/// `agents/in/7/..` what has been said to it, `agents/busy/7/..` that this has not been dealt with, `agents/work/..` how pieces of work ended, `agents/files/..` contents
+/// that are not in the project yet, and `agents/home/7/..` on which machines it has lived. Each is written once and never changed: of two who write the same one hears of it. `bell` gets the agents that should be woken.
 pub layer Store.Records(bell: std.sync.Channel<u64>): Store needs { helix.Quorum } {
     fn put(agent: u64, i: Input) -> bool {
         let name = key_name(i.key)
@@ -113,6 +119,23 @@ pub layer Store.Records(bell: std.sync.Channel<u64>): Store needs { helix.Quorum
             all.insert(n, v)
         }
         [(n, v.clone()) for (n, v) in all.entries()]
+    }
+    fn save(hash: str, bytes: Vec<u8>) -> bool {
+        // The last one says that it is all there.
+        if (helix.Quorum.look(.Get { key: "agents/files/$hash/end" }) ?? []).len() > 0 { return true }
+        let (at, i): (u64, u64) = (0, 0)
+        while at < bytes.len() {
+            let n = std.num.min(PART, bytes.len() - at)
+            if once("agents/files/$hash/${padded(i)}", bytes.view_of()[at..at + n].to_vec()) == .No { return false }
+            at += n; i += 1
+        }
+        once("agents/files/$hash/end", []) != .No
+    }
+    fn load(hash: str) -> Option<Vec<u8>> {
+        let .Some(all) = everything("agents/files/$hash/") else { return .None }
+        let out: Vec<u8> = []
+        for (_, b) in all { out.push_bytes(b.view_of()) }
+        if capsule.hash_of(out.view_of()) == hash { .Some(out) } else { .None }
     }
     fn nudge(agent: u64) { let _ = bell.try_send(agent) }
     fn home(agent: u64) -> Option<(u64, u64)> {

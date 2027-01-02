@@ -20,6 +20,8 @@ namespace cortex
     /// An answer of the model that came before what was saved had been read.
     early: Option<(u64, Said)> = .None
     settled: Vec<str> = []
+    /// What its helpers have been told, and whether that is sure to get there.
+    passed: Map<str, bool> = Map.new()
     /// The time at the last `wake`, and at what is under way.
     now: u64 = 0, since: u64 = 0
 }
@@ -28,6 +30,11 @@ const SAVE: std.time.Duration = std.time.seconds(10)
 /// How long a request to the model may take, and how often it is tried when the model is busy.
 const THINK: std.time.Duration = std.time.seconds(900)
 const MODEL_TRIES: u64 = 8
+
+/// Something that is said to it while a step is being done. `done`: the helper that is done with this, or "".
+@derive(bind.Pack, std.Eq, std.Show) pub struct Heard { key: str, text: str, done: str, got: Option<Got> }
+/// `Over`: nobody waits for that step any more.
+@derive(bind.Pack, std.Eq, std.Show) pub enum News { Wait, Over, Some { all: Vec<Heard> } }
 
 @derive(cells.Actor)
 pub service Agents {
@@ -41,8 +48,33 @@ pub service Agents {
         go(mut s, mut ctx)
         true
     }
-    /// Stops what it is doing. It hears what is said to it after that.
-    fn stop(mut s: Mind, mut ctx: cells.Context<Mind>) { if s.known && s.talk.on { s.next.push(.Over { why: "the user stopped it" }); go(mut s, mut ctx) } }
+
+    /// Claude Code wants a helper for `task`, which begins with `files`. Asked for until this says what came of it. The same `id` is the same helper.
+    fn take_on(mut s: Mind, step: u64, id: str, task: str, files: str, mut ctx: cells.Context<Mind>) -> Option<str> {
+        if !s.known { go(mut s, mut ctx); return .None }
+        let call = "$HELP$id"
+        for h in s.talk.helpers { if h.call == call { return .Some("${h.name} is at work. It is agent ${number_for(ctx.me.number, call)}.") } }
+        if !s.talk.asking || s.talk.steps != step || s.talk.parent != 0 { return .Some("") }
+        if s.saving.any({ e => helps(e, call) }) || s.next.any({ e => helps(e, call) }) { return .None }
+        let i = Input { key: "${ctx.me.number}/$call", text: "$FOR_HELPERS\n\n$task", back: ctx.me.number, call: call.clone(), settings: .Some(Settings { check: "", ..s.talk.settings.clone() }), files: files.clone() }
+        s.next.push(.Helps { call, input: i })
+        go(mut s, mut ctx)
+        .None
+    }
+    /// Its helpers, by what they are called and by their calls. `.None`: it can not say now.
+    fn helpers(mut s: Mind, mut ctx: cells.Context<Mind>) -> Option<Vec<(str, str)>> {
+        if !s.known { go(mut s, mut ctx); return .None }
+        .Some([(h.name.clone(), h.call.clone()) for h in s.talk.helpers])
+    }
+    /// What there is to hear for whoever does step `step`.
+    fn news(mut s: Mind, step: u64, mut ctx: cells.Context<Mind>) -> News {
+        if !s.known { go(mut s, mut ctx); return .Wait }
+        if !s.talk.asking || s.talk.steps != step { return .Over }
+        .Some { all: [Heard { key: w.key.clone(), text: s.talk.words_of(w), done: if w.ends { s.talk.name_of(w.by) } else { "" }, got: s.talk.got(w) } for w in s.talk.waiting if w.steer] }
+    }
+    fn passed(mut s: Mind, reply: cells.Reply<bool>, what: str, mut ctx: cells.Context<Mind>) {
+        if reply is .Got(true) { s.passed.insert(what.clone(), true); go(mut s, mut ctx) } else { let _ = s.passed.remove(what); ctx.after(std.time.seconds(1), Agents.msg_poke()) }
+    }
 
     /// `names`: of all that it has been told and not dealt with. Whoever has put something there and told nobody else is heard this way.
     fn wake(mut s: Mind, now: u64, names: Vec<str>, mut ctx: cells.Context<Mind>) {
@@ -68,7 +100,7 @@ pub service Agents {
         s.talk = Talk {}
         for batch in x.log { for e in batch { s.talk.take(e) } }
         for i in x.inputs { let _ = s.talk.hear(i) }
-        s.seq = x.log.len(); s.known = true; s.asked = 0; s.sent = []; s.fresh = []
+        s.seq = x.log.len(); s.known = true; s.asked = 0; s.sent = []; s.fresh = []; s.passed = Map.new()
         if s.early is .Some(e) { if s.talk.asking && s.talk.steps == e.0 { s.asked = e.0; s.next.push(.Said { said: e.1.clone() }) } }
         s.early = .None
         go(mut s, mut ctx)
@@ -89,6 +121,7 @@ pub service Agents {
             s.talk.take(e)
             if e is .Began { calls } { s.fresh = calls.clone() }
             if e is .Step { .. } { s.fresh = [think_call(s.talk.steps)] }
+            if e is .Stopped { .. } { for (_, w) in s.works.entries() { ctx.send(w, Works.msg_drop()) }; s.works = Map.new(); s.sent = []; s.asked = 0 }
         }
         go(mut s, mut ctx)
     }
@@ -127,7 +160,7 @@ pub service Agents {
     fn ended(mut s: Mind, call: str, text: str, failed: bool, mut ctx: cells.Context<Mind>) -> bool {
         if !s.known { go(mut s, mut ctx); return false }
         if s.talk.asking && call == think_call(s.talk.steps) && is_claude_code(s.talk.settings) {
-            if !said_already(s) { s.next.push(match claude_said(text, failed) { .Said { said } => .Said { said: said.clone() }, .No { why } | .Busy { why, .. } => .Over { why: why.clone() } }); go(mut s, mut ctx) }
+            if !said_already(s) { s.next.push(match claude_said(s.talk.waiting, text, failed) { .Said { said } => .Said { said: said.clone() }, .No { why } | .Busy { why, .. } => .Over { why: why.clone() } }); go(mut s, mut ctx) }
             return false
         }
         if !s.talk.open.any({ o => o.call.id == call && o.result is .None }) { let _ = s.works.remove(call); return true }
@@ -149,10 +182,17 @@ pub service Agents {
     fn settled(mut s: Mind, reply: cells.Reply<bool>, keys: Vec<str>) { if reply is .Got(true) { for k in keys { if !s.settled.contains(k) { s.settled.push(k.clone()) } } } }
 }
 
-fn forget(mut s: Mind) { s.known = false; s.reading = false; s.saving = []; s.next = []; s.asked = 0; s.sent = []; s.fresh = []; s.since = 0 }
+fn forget(mut s: Mind) { s.known = false; s.reading = false; s.saving = []; s.next = []; s.asked = 0; s.sent = []; s.fresh = []; s.since = 0; s.passed = Map.new() }
 /// Whether the answer to the model's step is waiting to be saved, or its end.
 fn said_already(s: Mind) -> bool { s.saving.any({ e => ends_step(e) }) || s.next.any({ e => ends_step(e) }) }
 fn ends_step(e: Event) -> bool { e is .Said { .. } || e is .Over { .. } }
+fn helps(e: Event, call: str) -> bool { if e is .Helps { call: c, .. } { c == call } else { false } }
+/// Tells the helper that was started with `call`, however often this agent begins anew: the same key counts once.
+fn pass_on(mut s: Mind, what: str, call: str, i: Input, mut ctx: cells.Context<Mind>) {
+    if s.passed.contains(what) { return }
+    s.passed.insert(what.clone(), false)
+    ctx.run(Outside.job_put(number_for(ctx.me.number, call), i), SAVE, Agents.then_passed(what.clone()))
+}
 fn ends_call(e: Event, call: str) -> bool { if e is .Ended { call: c, .. } { c == call } else { false } }
 /// What was asked for has not got through: it is asked for again soon.
 fn once_more(mut s: Mind, call: str, mut ctx: cells.Context<Mind>) { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()) }
@@ -170,6 +210,9 @@ fn think(s: Mind, mut ctx: cells.Context<Mind>) {
 fn go(mut s: Mind, mut ctx: cells.Context<Mind>) {
     if !s.known { if !s.reading { s.reading = true; s.since = s.now; ctx.run(Outside.job_read(ctx.me.number), SAVE, Agents.then_seen()) }; return }
     if !s.saving.is_empty() { return }
+    let me = ctx.me.number
+    for h in s.talk.helpers.clone() { pass_on(mut s, h.call, h.call, h.input, mut ctx) }
+    for c in s.talk.stops.clone() { pass_on(mut s, "stop $c", c, Input { key: "stop-$me-$c", text: "", back: me, stop: true }, mut ctx) }
     if s.next.is_empty() {
         match s.talk.next() {
             .Save { events } => s.next = events.clone()
@@ -186,10 +229,13 @@ fn go(mut s: Mind, mut ctx: cells.Context<Mind>) {
                 ctx.run(Outside.job_here(), SAVE, Agents.then_placed(s.talk.steps))
             }
             .Run { calls } => for c in calls { if !s.sent.contains(c.id) { s.sent.push(c.id.clone()); hand_out(mut s, c, mut ctx) } }
+            .Wait => ()
             .Rest => {
-                let ended: Vec<(str, str)> = []
-                for (k, end) in s.talk.heard.entries() { if !s.settled.contains(k) { ended.push((k.clone(), end.clone())) } }
-                if !ended.is_empty() { let keys: Vec<str> = [k.clone() for (k, _) in ended]; ctx.run(Outside.job_settle(ctx.me.number, ended), SAVE, Agents.then_settled(keys)) }
+                // As long as it has something to do it is woken, so its helpers hear of their end in any case.
+                if s.talk.stops.any({ c => s.passed.lookup("stop $c") != .Some(true) }) { return }
+                let ended: Vec<End> = []
+                for (k, end) in s.talk.heard.entries() { if !s.settled.contains(k) { ended.push(End { key: k.clone(), text: end.clone(), files: s.talk.files.clone() }) } }
+                if !ended.is_empty() { let keys: Vec<str> = [e.key.clone() for e in ended]; ctx.run(Outside.job_settle(ctx.me.number, ended), SAVE, Agents.then_settled(keys)) }
             }
         }
     }

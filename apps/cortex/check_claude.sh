@@ -6,7 +6,7 @@ trap 'kill -9 $P1 $P2 $P3 2>/dev/null || true' EXIT
 if [ -n "$OLD" ]; then cp -r "$OLD/bin" "$OLD/graft" "$OLD/cortex" "$OLD/releases" "$OLD/graft.pub" "$OLD/.graft" "$D/"; cd "$D"; else
   blood build graftctl.main --release --export-rt -o "$D/graft" > "$D/log" 2>&1 || { cat "$D/log"; exit 1; }
   blood build cortexapp.main --release -o "$D/cortex" > "$D/log" 2>&1 || { cat "$D/log"; exit 1; }
-  mkdir "$D/bin"; blood build capsuleapp.main --release -o "$D/bin/capsule" > "$D/log" 2>&1 || { cat "$D/log"; exit 1; }
+  mkdir "$D/bin"; cp "$D/cortex" "$D/bin/"; blood build capsuleapp.main --release -o "$D/bin/capsule" > "$D/log" 2>&1 || { cat "$D/log"; exit 1; }
   cd "$D"; mkdir -p src/pkg src/apps; cp -r "$R/std" src/; for p in cortex helix bsqlite cells capsule walk git graft http tls html diff schedule verify; do cp -r "$R/pkg/$p" src/pkg/; done; cp -r "$R/apps/cortex" "$R/apps/poke" src/apps/
   cd src; echo 'Workspace { members: ["std", "pkg/*", "pkg/tls/io", "pkg/git/config", "apps/*"] }' > workspace.blood
   "$D/graft" key > ../said; "$D/graft" group > ../said; "$D/graft" build apps/cortex > ../said 2>&1 || { cat ../said; exit 1; }
@@ -38,6 +38,29 @@ do: echo $a > own$a.txt
 do: cat $D/secret > got$a.txt"; done; for a in 11 12 13 14; do rested $a; done
 [ "$(sort "$W/app/shared.txt" | tr '\n' ' ')" = "line11 line12 line13 line14 " ] || { cat "$W/app/shared.txt"; bad "all lines should be there"; }; [ "$(cat "$W"/app/own1?.txt | wc -l)" = 4 ] || bad "all files should be there"; ! grep -q secret "$W"/app/got*.txt || bad "a secret got out"
 [ "$(for i in 1 2 3; do CAPSULE_HOME="$W/store$i" capsule list; done | wc -l)" = 0 ] || bad "no sandbox should be left"
+echo "an agent has helpers on other machines, which begin with its files and bring back what they change"; echo old > "$W/app/both.txt"; rm -f "$W/fake/log"
+say 20 "do: echo mine > begun.txt
+do: echo bug >> code.txt
+start: do: cat begun.txt > h1.txt; echo one >> h1.txt\\ndo: sed -i s/bug/fixed/ code.txt; echo h1 > both.txt
+start: do: sleep 3; echo two > h2.txt\\nmessage: parent nearly there\\nstart: no
+do: echo parent > both.txt
+check: h1
+message: h9 hello"; t=0; until grep -q "start: h2 is at work" "$W/fake/log" 2>/dev/null; do sleep 0.1; t=$((t+1)); [ $t -lt 400 ] || { cat "$W/fake/log"; bad "two helpers should be at work"; }; done
+[ ! -e "$W/app/begun.txt" ] || bad "nothing should be in the project yet"; rested 20; cat "$W/shown20" | cut -c1-200 | sed 's/^/   /'
+[ "$(cat "$W/app/h1.txt" | tr '\n' ' ')" = "mine one " ] && [ "$(cat "$W/app/h2.txt")" = two ] && [ "$(tail -1 "$W/app/code.txt")" = fixed ] || { sed 's/^/   /' "$W/fake/log"; bad "what the helpers did should be there"; }
+[ "$(cat "$W/app/both.txt")" = parent ] || bad "what both have changed is as the agent left it"; grep -q "How h1 has them is in" "$W/fake/log" || bad "it should be told of that"
+grep -q "Helper h2 says:.*nearly there" "$W/fake/log" || bad "what a helper says should be heard"; grep -q "has no start" "$W/fake/log" || bad "a helper has none"; grep -q "message failed: there is no .h9" "$W/fake/log" || bad "h9"
+echo "a helper is done while its agent is still at it"; say 24 "start: do: echo early > early.txt
+do: sleep 12; echo late > late.txt"; rested 24; grep -q "hears: Helper h1 is done" "$W/fake/log" || bad "it should be heard at once"; [ "$(cat "$W/app/early.txt" "$W/app/late.txt" | tr '\n' ' ')" = "early late " ] || bad "both should be there"
+echo "a helper is stopped, and an agent with all its helpers"; rm -f "$W/fake/log"
+say 21 "start: do: sleep 300
+stop: h1"; rested 21; has 21 "It did not finish: it was stopped"
+say 22 "start: do: sleep 300
+start: do: sleep 300"; until_log "start: h2 is at work"; sleep 4; (cd "$(on)"; "$D/cortex" stop 22) || bad stop; rested 22; has 22 "(it did not finish: it was stopped)"
+t=0; while ps -eo args | grep -q "^sleep 300"; do sleep 0.5; t=$((t+1)); [ $t -lt 30 ] || bad "its helpers should have been stopped"; done
+t=0; while [ "$(for i in 1 2 3; do CAPSULE_HOME="$W/store$i" capsule list; done | wc -l)" != 0 ]; do sleep 0.5; t=$((t+1)); [ $t -lt 20 ] || bad "no sandbox should be left"; done
+begin "the node of a helper dies, and it goes on elsewhere" 6 "t1 t2 t3"; say 23 "start: do: sleep 6; echo done > h.txt"; until_log "start: h1 is at work"; n=0; until [ "$(grep -c begins "$W/fake/log")" -ge 2 ]; do sleep 0.1; n=$((n+1)); [ $n -lt 400 ] || bad "the helper should begin"; done
+sleep 2; K=$(sed -n 's/^t\(.\) begins.*/\1/p' "$W/fake/log" | tail -1); eval kill -9 \$P$K; rested 23; [ "$(cat "$W/app/h.txt")" = done ] || { sed 's/^/   /' "$W/fake/log"; bad "its file should be there"; }; sed 's/^/   /' "$W/fake/log" | cut -c1-160
 begin "a node dies while its Claude Code is at work" 1 "t1 t2 t3"; say 7 apple; until_log begins; K=$(sed -n 's/^t\(.\) begins.*/\1/p' "$W/fake/log" | head -1); eval kill -9 \$P$K; rested 7; has 7 "apple after a loss done"
 ! grep -q "^t$K ends" "$W/fake/log" || bad "what the dead node had begun should have been stopped"; sed 's/^/   /' "$W/fake/log"
 begin "two subscriptions are used up" 2 "t1 t2 t3"; touch "$W/fake/t1/spent" "$W/fake/t3/spent"; for w in apple pear plum; do say 7 $w; rested 7; done; has 7 "apple pear plum.* done"; ! grep "t[13] begins" "$W/fake/log" || bad "spent"
