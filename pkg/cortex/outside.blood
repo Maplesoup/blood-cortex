@@ -29,8 +29,8 @@ pub shareable service Store {
     /// How piece `item` of `work` ended, and all that is known of `work`: so that nothing that is done is done again.
     fn keep(work: u64, item: u64, ok: bool, text: str) -> bool
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>>
-    /// The agents that still have something to do, and the names, see [[key_name]], of what they have been told and not dealt with.
-    fn busy() -> Vec<(u64, Vec<str>)>
+    /// The agents that still have something to do, and the names, see [[key_name]], of what they have been told and not dealt with. Only of `agent` if that is not 0.
+    fn busy(agent: u64) -> Vec<(u64, Vec<str>)>
     /// Has the agent look soon at what there is for it. It would by itself, a little later.
     fn nudge(agent: u64)
     /// On which machine the agent lives, and how many it has lived on. `.None`: that can not be told.
@@ -72,39 +72,39 @@ pub layer Store.Records(bell: std.sync.Channel<u64>): Store needs { helix.Quorum
         let .Some(was) = helix.Quorum.look(.Get { key: key.clone() }) else { return false }
         if was.is_empty() {
             let .Some(all) = helix.Quorum.look(.List { below: "agents/in/$agent/", after: "", most: 1_000_000, values: false }) else { return false }
-            if helix.Quorum.write([.Once { key, value: packed_in((all.len(), i.clone())) }, .Once { key: "agents/busy/$agent/$name", value: [] }]) is .None { return false }
+            if helix.Quorum.write([.Once { key, value: packed((all.len(), i.clone())) }, .Once { key: "agents/busy/$agent/$name", value: [] }]) is .None { return false }
         }
         let _ = bell.try_send(agent)
         true
     }
-    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote { once("agents/log/$agent/${padded(seq)}", packed_in(events)) }
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote { once("agents/log/$agent/${padded(seq)}", packed(events)) }
     fn read(agent: u64) -> Option<Saved> {
         let s = Saved {}
         let .Some(log) = everything("agents/log/$agent/") else { return .None }
         for (name, b) in log {
             // One that is missing would make nonsense of the rest.
             if name != padded(s.log.len()) { return .None }
-            s.log.push(try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None })
+            s.log.push(unpacked<Vec<Event>>(b) ?? { return .None })
         }
         let .Some(told) = everything("agents/in/$agent/") else { return .None }
         let all: Vec<(u64, Input)> = []
-        for (_, b) in told { all.push(try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }) }
+        for (_, b) in told { all.push(unpacked<(u64, Input)>(b) ?? { return .None }) }
         all.sort_by { a, b => a.0.cmp(b.0) }
         for (_, i) in all { s.inputs.push(i.clone()) }
         .Some(s)
     }
     fn settle(agent: u64, keys: Vec<str>) -> bool { helix.Quorum.write([.Drop { key: "agents/busy/$agent/${key_name(k)}" } for k in keys]) is .Some(_) }
     // Whichever was first counts.
-    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { once("agents/work/$work/${padded(item)}", packed_in((item, ok, text.clone()))) != .No }
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { once("agents/work/$work/${padded(item)}", packed((item, ok, text.clone()))) != .No }
     fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> {
         let out: Vec<(u64, bool, str)> = []
         let .Some(all) = everything("agents/work/$work/") else { return .None }
-        for (_, b) in all { out.push(try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }) }
+        for (_, b) in all { out.push(unpacked<(u64, bool, str)>(b) ?? { return .None }) }
         .Some(out)
     }
-    fn busy() -> Vec<(u64, Vec<str>)> {
+    fn busy(agent: u64) -> Vec<(u64, Vec<str>)> {
         let all: Map<u64, Vec<str>> = Map.new()
-        for r in helix.Quorum.look(.List { below: "agents/busy/", after: "", most: 100_000, values: false }) ?? [] {
+        for r in helix.Quorum.look(.List { below: if agent == 0 { "agents/busy/" } else { "agents/busy/$agent/" }, after: "", most: 100_000, values: false }) ?? [] {
             let at = r.key.split("/")
             if at.len() != 4 { continue }
             let n = std.num.parse_u64(at[2].clone()) ?? { continue }
@@ -118,12 +118,13 @@ pub layer Store.Records(bell: std.sync.Channel<u64>): Store needs { helix.Quorum
     fn home(agent: u64) -> Option<(u64, u64)> {
         let .Some(all) = everything("agents/home/$agent/") else { return .None }
         if all.is_empty() { return .Some((0, 0)) }
-        let m: u64 = try { let b = all[all.len() - 1].1.clone(); let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return .None }
+        let m = unpacked<u64>(all[all.len() - 1].1) ?? { return .None }
         .Some((m, all.len()))
     }
-    fn move_to(agent: u64, machine: u64, after: u64) -> bool { once("agents/home/$agent/${padded(after)}", packed_in(machine)) == .Ok }
+    fn move_to(agent: u64, machine: u64, after: u64) -> bool { once("agents/home/$agent/${padded(after)}", packed(machine)) == .Ok }
 }
-fn packed_in<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
+fn packed<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
+fn unpacked<T: bind.Pack>(b: Vec<u8>) -> Option<T> { try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; .Some(bind.Pack.unpack(b.view_of(), mut r)?) } catch { _ => .None } }
 fn once(key: str, value: Vec<u8>) -> Wrote needs { helix.Quorum } { match helix.Quorum.write([.Once { key: key.clone(), value: value.clone() }]) { .Some(did) => if did.is_empty() || did[0] == .Ok { .Ok } else { .Other }, .None => .No } }
 /// All that begins like this, by the rest of its name.
 fn everything(below: str) -> Option<Vec<(str, Vec<u8>)>> needs { helix.Quorum } {
@@ -131,40 +132,10 @@ fn everything(below: str) -> Option<Vec<(str, Vec<u8>)>> needs { helix.Quorum } 
     let after = ""
     loop {
         let .Some(rows) = helix.Quorum.look(.List { below: below.clone(), after: after.clone(), most: 50, values: true }) else { return .None }
-        if rows.is_empty() { return .Some(out) }
-        for r in rows { after = r.key.clone(); out.push((r.key[below.len()..r.key.len()].clone(), r.value.clone())) }
+        let size: u64 = 0
+        for r in rows { size += r.key.len() + r.value.len(); after = r.key.clone(); out.push((r.key[below.len()..r.key.len()].clone(), r.value.clone())) }
+        if rows.len() < 50 && size <= helix.LIST_BYTES { return .Some(out) }
     }
 }
 fn padded(n: u64) -> str { let s = "$n"; while s.len() < 8 { s = "0$s" }; s }
 fn key_name(k: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(k)))[0u64..24u64].clone() }
-
-/// In memory, for tests.
-pub struct Shelf { work: Map<u64, Vec<(u64, bool, str)>>, log: Map<u64, Vec<Vec<Event>>>, inputs: Map<u64, Vec<Input>>, busy: Vec<(u64, str)> }
-pub fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new(std.sync.Mutex.new(Shelf { work: Map.new(), log: Map.new(), inputs: Map.new(), busy: [] })) }
-pub layer Store.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Store {
-    fn put(agent: u64, i: Input) -> bool {
-        std.sync.Shared.with(all) { a => a.with { mut x =>
-            let v = x.inputs.lookup(agent) ?? []
-            for o in v { if o.key == i.key { return true } }
-            v.push(i.clone()); x.inputs.insert(agent, v); x.busy.push((agent, i.key.clone()))
-            true
-        } }
-    }
-    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote {
-        std.sync.Shared.with(all) { a => a.with { mut x =>
-            let v = x.log.lookup(agent) ?? []
-            if seq < v.len() { return if v[seq] == events { .Ok } else { .Other } }
-            if seq > v.len() { return .No }
-            v.push(events.clone()); x.log.insert(agent, v)
-            .Ok
-        } }
-    }
-    fn read(agent: u64) -> Option<Saved> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(Saved { log: x.log.lookup(agent) ?? [], inputs: x.inputs.lookup(agent) ?? [] }) } } }
-    fn settle(agent: u64, keys: Vec<str>) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => x.busy.retain { b => !(b.0 == agent && keys.contains(b.1)) } } }; true }
-    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let v = x.work.lookup(work) ?? []; if !v.any({ k => k.0 == item }) { v.push((item, ok, text.clone())); x.work.insert(work, v) }; true } } }
-    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(x.work.lookup(work) ?? []) } } }
-    fn busy() -> Vec<(u64, Vec<str>)> { std.sync.Shared.with(all) { a => a.with { mut x => let m: Map<u64, Vec<str>> = Map.new(); for b in x.busy { let v = m.lookup(b.0) ?? []; v.push(key_name(b.1)); m.insert(b.0, v) }; [(n, v.clone()) for (n, v) in m.entries()] } } }
-    fn nudge(_agent: u64) {}
-    fn home(_agent: u64) -> Option<(u64, u64)> { .Some((1, 1)) }
-    fn move_to(_agent: u64, _machine: u64, _after: u64) -> bool { false }
-}

@@ -11,7 +11,6 @@
 /// Something is said to agent 7 with `cortex.tell(p, 7, text, cortex.Settings { folder: "/work/app" })`, wherever that comes from.
 namespace cortex
 
-
 /// Sees to the requests of agents to their models, keeps what they have been through together with the other machines, as `keeps` says, and wakes those that live here and have
 /// not finished. Lends machine `m` to them, too. Until the pool is over.
 pub fn beside<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine, keeps: helix.Spec, model: Anthropic)
@@ -69,8 +68,9 @@ fn keeper<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pac
         let here = cells.machine(p)
         let there = cells.machines(p)
         for (m, _) in gone.entries() { if there.contains(m) { let _ = gone.remove(m) } }
-        for (a, names) in Store.busy() {
-            if !all && !rung.contains(a) { continue }
+        let some: Vec<(u64, Vec<str>)> = []
+        if all { some = Store.busy(0) } else { for a in rung { some.append_move(Store.busy(a)) } }
+        for (a, names) in some {
             let .Some((home, moves)) = Store.home(a) else { continue }
             if home != 0 && home != here {
                 if there.contains(home) { if !all { cells.pool_send(p, Agents.at(home, a), Agents.msg_wake(now, names)) }; continue }
@@ -89,13 +89,13 @@ const AWAY: u64 = 3_000
 
 /// Says something to an agent, which starts it if there is none yet: `new` is what it is like then. For whatever is not an actor, such as an API or a clock. `true`: it is saved, and
 /// will be heard. `false`: nobody can tell.
-pub fn tell<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64, text: str, new: Settings) -> bool needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+pub fn tell<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64, text: str, new: Settings) -> bool needs { cells.Room, std.sys.Clock } {
     if agent == 0 || agent >= 1u64 << 40 { return false }
     let i = Input { key: "said at ${std.sys.Clock.wall().ns}", text: text.clone(), steer: true, settings: .Some(new.clone()) }
     cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_tell(agent, i), std.time.seconds(15)) is .Got(true)
 }
 /// All that an agent has been through, see [[shown]] and [[rests]]. `.None`: it can not be told.
-pub fn talk<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64) -> Option<Saved> needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+pub fn talk<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, agent: u64) -> Option<Saved> needs { cells.Room } {
     if cells.pool_ask(p, Board.at(cells.machine(p), 1), Board.msg_talk(agent), std.time.seconds(15)) is .Got(s) { s.clone() } else { .None }
 }
 fn talk_of(s: Saved) -> Talk { let t = Talk {}; for b in s.log { for e in b { t.take(e) } }; for i in s.inputs { let _ = t.hear(i) }; t }

@@ -16,7 +16,8 @@ pub fn all_tools() -> Vec<Tool> {
         Tool { name: "tell", about: "Tells another agent something, by its number. It hears it at its next step. There is no answer, but it may tell you something in turn.", input: r#"{"type":"object","properties":{"agent":{"type":"integer","description":"The number of the agent"},"text":{"type":"string"}},"required":["agent","text"]}"# }
     ]
 }
-pub fn tools_of(s: Settings) -> Vec<str> { [t.name.clone() for t in all_tools() if s.tools.is_empty() || s.tools.contains(t.name)] }
+fn may_use(s: Settings, tool: str) -> bool { s.tools.is_empty() || s.tools.contains(tool) }
+pub fn tools_of(s: Settings) -> Vec<str> { [t.name.clone() for t in all_tools() if may_use(s, t.name)] }
 
 @derive(std.Json) struct ShellIn { command: str, seconds: Option<u64> }
 @derive(std.Json) struct SpreadIn { command: str, items: Vec<str>, needs: Option<Vec<str>>, seconds: Option<u64>, repeat: bool }
@@ -32,8 +33,7 @@ pub fn order_for(c: Call, s: Settings, me: u64) -> Handed {
     if !tools_of(s).contains(c.tool) { return .Bad { why: "There is no tool `${c.tool}`. You have: ${listed(tools_of(s))}" } }
     let here: Vec<str> = ["folder:${s.folder}", "files"]
     let there: Vec<str> = ["folder:${s.folder}", "shell"]
-    let single: Vec<str> = [""]
-    let one = Order { agent: me, call: c.id.clone(), what: .File { tool: c.tool.clone(), input: c.input.clone() }, items: single, folder: s.folder.clone(), needs: here }
+    let one = Order { agent: me, call: c.id.clone(), what: .File { tool: c.tool.clone(), input: c.input.clone() }, folder: s.folder.clone(), needs: here }
     match c.tool {
         "read" | "search" => { one.repeat = true; .Order { order: one } }
         // A machine that is only thought to be gone might write over what was changed since.

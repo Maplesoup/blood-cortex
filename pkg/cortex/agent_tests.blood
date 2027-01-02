@@ -27,9 +27,9 @@ fn pretended(ask: Ask, busy: u64) -> Thought {
         let h = std.hash.blake3(std.bytes.of_str("${ask.agent} ${ask.step} $n"))
         if busy > 0 && h[0].to_u64() % busy == 0 { return .Busy { why: "overloaded", wait: 0 } }
         if !sound(ask.lines) { return .No { why: "these lines make no sense" } }
-        let helper = !ask.tools.contains("helper")
+        let helper = !may_use(ask.settings, "helper")
         let id = "a${ask.agent}s${ask.step}"
-        if ask.tools.is_empty() || n >= (if helper { 2u64 } else { 5u64 }) { return .Said { said: Said { text: "all done, ${ask.agent}" } } }
+        if ask.last || n >= (if helper { 2u64 } else { 5u64 }) { return .Said { said: Said { text: "all done, ${ask.agent}" } } }
         let calls: Vec<Call> = match n {
             0 => [Call { id: "$id-0", tool: "shell", input: r#"{"command":"make"}"# }, Call { id: "$id-1", tool: "read", input: r#"{"path":"a"}"# }]
             1 => [Call { id: "$id-0", tool: "spread", input: r#"{"command":"test {item}","items":["a","b","c","d","e"],"repeat":true}"# }]
@@ -58,7 +58,7 @@ fn play(keep: std.sync.Shared<std.sync.Mutex<Shelf>>, trouble: bool, die: bool) 
         while rounds < 400 {
             rounds += 1
             let rough = trouble && rounds < 60
-            for (a, names) in Store.busy() { w.send(w.start_as(a, Agents.msg_start()), Agents.msg_wake(now, names)) }
+            for (a, names) in Store.busy(0) { w.send(w.start_as(a, Agents.msg_start()), Agents.msg_wake(now, names)) }
             w.run_with(if rough { cells.Trouble { crash: 12, slow: 10 } } else { cells.no_trouble() }, { job => .Some(any_job(job)) })
             for i in 0..hands.len() {
                 if die && rounds < 60 && Gen.below(12) == 0 { hands[i] = Hand { name: "m$born", at: [] }; born += 1; continue }
@@ -81,9 +81,9 @@ fn play(keep: std.sync.Shared<std.sync.Mutex<Shelf>>, trouble: bool, die: bool) 
                 }
             }
             now += 1_000
-            if Store.busy().is_empty() { break }
+            if Store.busy(0).is_empty() { break }
         }
-        w.check(Store.busy().is_empty(), "everybody comes to rest")
+        w.check(Store.busy(0).is_empty(), "everybody comes to rest")
     }
     let talks: Map<u64, Talk> = Map.new()
     std.sync.Shared.with(keep) { a => a.with { mut x => for (n, log) in x.log.entries() { let t = Talk {}; for b in log { for e in b { t.take(e) } }; talks.insert(n, t) } } }
@@ -133,4 +133,62 @@ prop "a piece that must not be done twice is begun once, whatever the board thin
         w.run_with(cells.no_trouble(), { _job => .None })
         assert w.look(id, Works.msg_may(1)) && !w.look(id, Works.msg_may(2))
     }
+}
+
+/// Where talks are kept in these tests: in memory.
+struct Shelf { work: Map<u64, Vec<(u64, bool, str)>>, log: Map<u64, Vec<Vec<Event>>>, inputs: Map<u64, Vec<Input>>, busy: Vec<(u64, str)> }
+fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new(std.sync.Mutex.new(Shelf { work: Map.new(), log: Map.new(), inputs: Map.new(), busy: [] })) }
+layer Store.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Store {
+    fn put(agent: u64, i: Input) -> bool {
+        std.sync.Shared.with(all) { a => a.with { mut x =>
+            let v = x.inputs.lookup(agent) ?? []
+            for o in v { if o.key == i.key { return true } }
+            v.push(i.clone()); x.inputs.insert(agent, v); x.busy.push((agent, i.key.clone()))
+            true
+        } }
+    }
+    fn append(agent: u64, seq: u64, events: Vec<Event>) -> Wrote {
+        std.sync.Shared.with(all) { a => a.with { mut x =>
+            let v = x.log.lookup(agent) ?? []
+            if seq < v.len() { return if v[seq] == events { .Ok } else { .Other } }
+            if seq > v.len() { return .No }
+            v.push(events.clone()); x.log.insert(agent, v)
+            .Ok
+        } }
+    }
+    fn read(agent: u64) -> Option<Saved> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(Saved { log: x.log.lookup(agent) ?? [], inputs: x.inputs.lookup(agent) ?? [] }) } } }
+    fn settle(agent: u64, keys: Vec<str>) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => x.busy.retain { b => !(b.0 == agent && keys.contains(b.1)) } } }; true }
+    fn keep(work: u64, item: u64, ok: bool, text: str) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let v = x.work.lookup(work) ?? []; if !v.any({ k => k.0 == item }) { v.push((item, ok, text.clone())); x.work.insert(work, v) }; true } } }
+    fn kept(work: u64) -> Option<Vec<(u64, bool, str)>> { std.sync.Shared.with(all) { a => a.with { mut x => .Some(x.work.lookup(work) ?? []) } } }
+    fn busy(agent: u64) -> Vec<(u64, Vec<str>)> { std.sync.Shared.with(all) { a => a.with { mut x => let m: Map<u64, Vec<str>> = Map.new(); for b in x.busy { if agent != 0 && b.0 != agent { continue }; let v = m.lookup(b.0) ?? []; v.push(key_name(b.1)); m.insert(b.0, v) }; [(n, v.clone()) for (n, v) in m.entries()] } } }
+    fn nudge(_agent: u64) {}
+    fn home(_agent: u64) -> Option<(u64, u64)> { .Some((1, 1)) }
+    fn move_to(_agent: u64, _machine: u64, _after: u64) -> bool { false }
+}
+
+@trials(1)
+prop "many pieces of one order are all given once, in order, and another order is not kept waiting" {
+    let w: cells.World<Team> = cells.world()
+    let b = w.start_as(1, Board.msg_start())
+    let (what, n): (What, u64) = (.Shell { command: "x" }, 600)
+    let (long, short) = (w.start(Works.msg_start(1)), w.start(Works.msg_start(2)))
+    assert w.look(long, Works.msg_begin(Order { agent: 1, call: "c", what: what.clone(), items: ["$i" for i in 0..n], folder: "/f", repeat: true }, false))
+    assert w.look(short, Works.msg_begin(Order { agent: 2, call: "c", what, folder: "/f", needs: ["rare"] }, false))
+    w.run_with(cells.no_trouble(), { _job => .None })
+    let (now, next, at): (u64, u64, Vec<(cells.Id<Work>, u64, u64)>) = (1_000_000, 0, [])
+    assert w.look(b, Board.msg_take("m", ["x"], 50, [], now)).is_empty()
+    now += 2_000
+    while next < n {
+        let more = w.look(b, Board.msg_take("m", ["rare"], 51, at, now))
+        at = []
+        for p in more {
+            assert w.look(p.by, Works.msg_may(p.item))
+            at.push((p.by, p.work, p.item))
+            if p.work == 1 { assert p.item == next && p.name == "$next"; next += 1 }
+        }
+        // The other order has one piece, and gets it at once.
+        if now == 1_002_000 { assert more.len() == 51 && at.any({ a => a.1 == 2 }) }
+        now += 100
+    }
+    assert w.look(b, Board.msg_take("m", ["rare"], 50, at, now)).is_empty()
 }

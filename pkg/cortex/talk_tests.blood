@@ -40,3 +40,23 @@ prop "a talk stays one that a model takes, hears everything once, and comes to r
     for e in log { again.take(e) }
     assert again == t
 }
+
+/// Whether `key` has been dealt with, and what came of it.
+fn Talk.ended(t: Talk, key: str) -> Option<str> {
+    for i in t.owed { if i.key == key { return .None } }
+    if t.heard.lookup(key) is .Some(x) { .Some(x.clone()) } else { .None }
+}
+/// Whether the model could be asked with these lines: every call has its result right after it, and nothing else has one.
+fn sound(lines: Vec<Line>) -> bool {
+    let owed: Vec<str> = []
+    for l in lines {
+        match l {
+            .Results { all } => { if all.len() != owed.len() { return false }; for r in all { if !owed.contains(r.call) { return false } }; owed = [] }
+            _ => {
+                if !owed.is_empty() { return false }
+                if l is .Agent { said } { owed = [c.id.clone() for c in said.calls] }
+            }
+        }
+    }
+    owed.is_empty()
+}

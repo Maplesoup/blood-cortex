@@ -1,8 +1,8 @@
 /// The tools on real files, what is saved in real files, and how Anthropic's format is written and read.
 namespace cortex
 
-fn on_file(folder: str, tool: str, input: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, home: 1, by: Works.at(1, 1), item: 0, name: "", what: .File { tool: tool.clone(), input: input.clone() }, folder: folder.clone(), needs: [], limit: 5_000, repeat: true }) }
-fn on_shell(folder: str, command: str, name: str, limit: u64) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, home: 1, by: Works.at(1, 1), item: 0, name: name.clone(), what: .Shell { command: command.clone() }, folder: folder.clone(), needs: [], limit, repeat: true }) }
+fn on_file(folder: str, tool: str, input: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, by: Works.at(1, 1), item: 0, name: "", what: .File { tool: tool.clone(), input: input.clone() }, folder: folder.clone(), needs: [], limit: 5_000, repeat: true }) }
+fn on_shell(folder: str, command: str, name: str, limit: u64) -> (bool, str) needs { std.sys.Fs, std.sys.Process } { perform(Piece { work: 1, by: Works.at(1, 1), item: 0, name: name.clone(), what: .Shell { command: command.clone() }, folder: folder.clone(), needs: [], limit, repeat: true }) }
 
 test "files are written, read, edited and found" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
@@ -61,7 +61,7 @@ test "what is saved is there again, and an entry is never replaced" {
     let bell: std.sync.Channel<u64> = std.sync.Channel.new(0)
     provide { helix.Quorum.Pretend(std.sync.Shared.share(all)) } { provide { Store.Records(bell) } {
         let i = Input { key: "a", text: "hello" }
-        assert Store.busy().is_empty()
+        assert Store.busy(0).is_empty()
         assert Store.put(7, i) && Store.put(7, i) && Store.put(7, Input { key: "b", text: "more" })
         assert Store.append(7, 0, [.Over { why: "x" }]) == .Ok
         assert Store.append(7, 0, [.Over { why: "x" }]) == .Ok
@@ -69,9 +69,9 @@ test "what is saved is there again, and an entry is never replaced" {
         assert Store.append(7, 1, [.Over { why: "z" }]) == .Ok
         let s = Store.read(7) ?? Saved {}
         assert s.log.len() == 2 && s.log[0] == [.Over { why: "x" }] && s.inputs.len() == 2 && s.inputs[0].text == "hello"
-        assert Store.busy().len() == 1 && Store.busy()[0].1.len() == 2
-        assert Store.settle(7, ["a"]) && Store.busy()[0].1 == [key_name("b")]
-        assert Store.settle(7, ["b"]) && Store.busy().is_empty()
+        assert Store.busy(0).len() == 1 && Store.busy(0)[0].1.len() == 2
+        assert Store.settle(7, ["a"]) && Store.busy(0)[0].1 == [key_name("b")]
+        assert Store.settle(7, ["b"]) && Store.busy(0).is_empty()
         // It lives nowhere, then on 3, and of two that take it over from there one gets it.
         assert Store.home(7) == .Some((0, 0)) && Store.move_to(7, 3, 0) && Store.home(7) == .Some((3, 1))
         assert Store.move_to(7, 1, 1) && !Store.move_to(7, 2, 1) && Store.home(7) == .Some((1, 2))
@@ -84,7 +84,7 @@ test "what is saved is there again, and an entry is never replaced" {
 
 test "what goes to Anthropic, and what comes back" {
     let said = Said { text: "Let me see.", calls: [Call { id: "t1", tool: "read", input: r#"{"path":"a"}"# }], finish: .Tools }
-    let a = Ask { agent: 1, step: 2, settings: Settings { system: "Be \"brief\"" }, lines: [.User { text: "Hi" }, .Agent { said }, .Results { all: [Outcome { call: "t1", text: "1: x", failed: false }] }, .User { text: "And?" }], tools: ["read"] }
+    let a = Ask { agent: 1, step: 2, settings: Settings { system: "Be \"brief\"" }, lines: [.User { text: "Hi" }, .Agent { said }, .Results { all: [Outcome { call: "t1", text: "1: x", failed: false }] }, .User { text: "And?" }], last: false }
     let b = anthropic_body(a)
     let c = std.json.Cursor.new(std.bytes.of_str(b).view_of())
     assert c.field("model")?.as_str()? == "claude-sonnet-5-6"
@@ -94,7 +94,7 @@ test "what goes to Anthropic, and what comes back" {
     assert n == 3
     assert b.contains(r#"{"type":"tool_use","id":"t1","name":"read","input":{"path":"a"}}"#)
     assert b.contains(r#"{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"1: x"},{"type":"text","text":"And?","cache_control":{"type":"ephemeral"}}"#)
-    a.tools = []
+    a.last = true
     assert anthropic_body(a).contains(r#""tool_choice":{"type":"none"}"#)
 
     let t = thought_in(200, r#"{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"t2","name":"shell","input":{"command":"ls \"a\""}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"cache_read_input_tokens":7,"output_tokens":3}}"#, 0)
@@ -111,12 +111,12 @@ test "a step for Claude Code: what is new for the machine that knows the session
     let t = Talk {}
     t.take(.Step { took: [Input { key: "a", text: "one", settings: .Some(s) }], note: "" })
     let o = order_for_claude(t, 7)
-    assert if o.what is .Claude { new, all, session, model, .. } { new == "one" && all == "one" && session == "" && model == "opus" } else { false }
+    assert if o.what is .Claude { step: s } { s.new == "one" && s.all == "one" && s.session == "" && s.model == "opus" } else { false }
     assert !o.repeat && o.needs == ["folder:/f", "claude-code"]
     t.take(.Said { said: Said { text: "yes", session: "s1" } })
     t.take(.Step { took: [Input { key: "b", text: "two" }], note: "" })
     let two = order_for_claude(t, 7)
-    assert if two.what is .Claude { new, all, session, .. } { new == "two" && session == "s1" && all.contains("Said to you: one") && all.contains("You said: yes") && all.contains("Said to you: two") } else { false }
+    assert if two.what is .Claude { step: s } { s.new == "two" && s.session == "s1" && s.all.contains("Said to you: one") && s.all.contains("You said: yes") && s.all.contains("Said to you: two") } else { false }
     assert two.call != o.call
     // Lost on the way: it is asked once more, and told so, three times at most. Having used up a subscription does not count.
     for _ in 0..5 { t.take(.Said { said: Said { finish: .Spent } }); assert t.next() == .Save { events: [.Step { took: [], note: SPENT_NOTE.clone() }] }; t.take(.Step { took: [], note: SPENT_NOTE.clone() }) }

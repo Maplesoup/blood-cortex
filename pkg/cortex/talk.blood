@@ -57,9 +57,9 @@ namespace cortex
     tokens_in: u64 = 0, tokens_out: u64 = 0
 }
 
-pub const CUT: str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
-pub const EMPTY: str = "Your previous response had no visible output. Continue and produce a visible response."
-pub const LAST: str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
+const CUT: str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+const EMPTY: str = "Your previous response had no visible output. Continue and produce a visible response."
+const LAST: str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
 
 /// Something is said to it. `false` if it knows that already.
 pub fn Talk.hear(mut t: Talk, i: Input) -> bool {
@@ -126,11 +126,6 @@ pub fn Talk.take(mut t: Talk, e: Event) {
 }
 /// What it said last.
 pub fn Talk.last_words(t: Talk) -> str { let out = ""; for l in t.lines { if l is .Agent { said } { if said.text.trim() != "" { out = said.text.clone() } } }; if out == "" { "Done." } else { out } }
-/// Whether `key` has been dealt with, and what came of it.
-pub fn Talk.ended(t: Talk, key: str) -> Option<str> {
-    for i in t.owed { if i.key == key { return .None } }
-    if t.heard.lookup(key) is .Some(x) { .Some(x.clone()) } else { .None }
-}
 
 /// What is to be done now.
 @derive(std.Eq, std.Show) pub enum Next {
@@ -168,19 +163,4 @@ pub fn Talk.next(t: Talk) -> Next {
     if t.waiting.is_empty() { return .Rest }
     // A new turn: all that steers, or else the first in the queue.
     .Save { events: [.Step { took: if steers.is_empty() { [t.waiting[0].clone()] } else { steers }, note: "" }] }
-}
-
-/// Whether the model could be asked with these lines: every call has its result right after it, and nothing else has one.
-pub fn sound(lines: Vec<Line>) -> bool {
-    let owed: Vec<str> = []
-    for l in lines {
-        match l {
-            .Results { all } => { if all.len() != owed.len() { return false }; for r in all { if !owed.contains(r.call) { return false } }; owed = [] }
-            _ => {
-                if !owed.is_empty() { return false }
-                if l is .Agent { said } { owed = [c.id.clone() for c in said.calls] }
-            }
-        }
-    }
-    owed.is_empty()
 }

@@ -5,8 +5,8 @@ namespace cortex
 
 /// `Busy` is worth another try after `wait` milliseconds, or whenever for 0; `No` is not.
 @derive(bind.Pack, std.Eq, std.Show) pub enum Thought { Said { said: Said }, Busy { why: str, wait: u64 }, No { why: str } }
-/// `tools` are the ones it may use: none at its last step.
-@derive(bind.Pack, std.Eq, std.Show) pub struct Ask { agent: u64, step: u64, settings: Settings, lines: Vec<Line>, tools: Vec<str> }
+/// `last`: it may use no tools any more.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Ask { agent: u64, step: u64, settings: Settings, lines: Vec<Line>, last: bool }
 
 /// The most that one answer may have, in tokens.
 const MOST_OUT: u64 = 16_000
@@ -14,7 +14,7 @@ const MOST_OUT: u64 = 16_000
 const ASKING: u64 = 100
 
 /// Only to say which job is meant.
-const NOTHING: Ask = Ask { agent: 0, step: 0, settings: Settings {}, lines: [], tools: [] }
+const NOTHING: Ask = Ask { agent: 0, step: 0, settings: Settings {}, lines: [], last: false }
 
 @derive(cells.Jobs) pub shareable service Model { fn ask(a: Ask) -> Thought }
 /// Where the model is, and the key, which no actor and no file ever sees.
@@ -53,13 +53,13 @@ pub fn anthropic_body(a: Ask) -> str {
         let n = messages.len()
         if n > 0 && messages[n - 1].0 == user { for b in blocks { messages[n - 1].1.push(b.clone()) } } else { messages.push((user, blocks)) }
     }
-    if a.tools.is_empty() { let n = messages.len(); if n > 0 && messages[n - 1].0 { messages[n - 1].1.push(text_block(LAST)) } }
+    if a.last { let n = messages.len(); if n > 0 && messages[n - 1].0 { messages[n - 1].1.push(text_block(LAST)) } }
     let out = "{\"model\":${js(a.settings.model)},\"max_tokens\":$MOST_OUT"
     if a.settings.system != "" { out.push(",\"system\":[{\"type\":\"text\",\"text\":${js(a.settings.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]") }
     // Those that are used in what is sent have to be there, also when none may be used any more.
     let tools = ""
-    for t in all_tools() { if !tools_of(a.settings).contains(t.name) { continue }; if tools != "" { tools.push(",") }; tools.push("{\"name\":${js(t.name)},\"description\":${js(t.about)},\"input_schema\":${t.input}}") }
-    if tools != "" { out.push(",\"tools\":[$tools]"); if a.tools.is_empty() { out.push(",\"tool_choice\":{\"type\":\"none\"}") } }
+    for t in all_tools() { if !may_use(a.settings, t.name) { continue }; if tools != "" { tools.push(",") }; tools.push("{\"name\":${js(t.name)},\"description\":${js(t.about)},\"input_schema\":${t.input}}") }
+    if tools != "" { out.push(",\"tools\":[$tools]"); if a.last { out.push(",\"tool_choice\":{\"type\":\"none\"}") } }
     out.push(",\"messages\":[")
     for i in 0..messages.len() {
         if i > 0 { out.push(",") }

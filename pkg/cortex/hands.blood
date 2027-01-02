@@ -11,13 +11,10 @@ pub struct Machine { name: str, folders: Vec<str>, also: Vec<str> = [], commands
     /// If it runs commands on files that others have.
     elsewhere: Option<Lends> = .None }
 
-/// What is under way here, by work and item.
-struct Desk { at: std.sync.Mutex<Vec<(u64, u64, u64)>>, todo: std.sync.Channel<Piece> }
-
 const POLL: std.time.Duration = std.time.millis(50)
 
 /// Takes work from the board and does it, until the pool is over. Files have hands of their own: a read is not to wait for long commands.
-pub fn lend<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+pub fn lend<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, m: Machine) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
     let folders: Vec<str> = ["folder:$f" for f in m.folders]
     // One that is started again is another: what it was at is not under way any more.
     let start = now_ms()
@@ -27,18 +24,20 @@ pub fn lend<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.P
     commands.push("shell")
     for a in m.also { commands.push(a.clone()); away.push(a.clone()) }
     scope {
-        let a = fork { hands(p, "${m.name}/files/$start", files, m.files, .None, .None) }
-        let d = fork { if m.elsewhere is .Some(x) { sweep_away(m.name); hands(p, "${m.name}/elsewhere/$start", away, x.at_once ?? 2, .None, .Some((m.name.clone(), x.clone()))) } }
-        let b = fork { if m.claude is .Some(x) { let c = x.clone(); c.machine = .Some(m.name.clone()); if boxed(c) { sweep(c) }; hands(p, "${m.name}/claude/$start", claude, c.at_once ?? 1, .Some(c.clone()), .None) } }
-        hands(p, "${m.name}/commands/$start", commands, m.commands, .None, .None)
+        let a = fork { hands(p, "${m.name}/files/$start", files, m.files, .Plain) }
+        let d = fork { if m.elsewhere is .Some(x) { sweep_away(m.name); hands(p, "${m.name}/elsewhere/$start", away, x.at_once ?? 2, .Away { machine: m.name.clone(), lends: x.clone() }) } }
+        let b = fork { if m.claude is .Some(x) { let c = x.clone(); c.machine = .Some(m.name.clone()); if boxed(c) { sweep(c) }; hands(p, "${m.name}/claude/$start", claude, c.at_once ?? 1, .Claude { c: c.clone() }) } }
+        hands(p, "${m.name}/commands/$start", commands, m.commands, .Plain)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move d)
     }
 }
+/// What some hands can do that others can not.
+enum Skill { Plain, Claude { c: ClaudeCode }, Away { machine: str, lends: Lends } }
 fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, name: str, offers: Vec<str>, at_once: u64, claude: Option<ClaudeCode>, lends: Option<(str, Lends)>) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, name: str, offers: Vec<str>, at_once: u64, skill: Skill) needs { cells.Room, Store, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
     if at_once == 0 { return }
     let at: std.sync.Mutex<Vec<(cells.Id<Work>, u64, u64)>> = std.sync.Mutex.new([])
     let arriving: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
@@ -51,11 +50,11 @@ fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack
             ts.push(fork {
                 loop {
                     let piece = todo.recv() catch { _ => break }
-                    if !(cells.pool_ask(p, piece.by, Works.msg_may(piece.item), std.time.seconds(5)) is .Got(true)) { at.with { mut v => v.retain { x => x != (piece.by, piece.work, piece.item) } }; continue }
+                    if !(cells.pool_ask(p, piece.by, Works.msg_may(piece.item), std.time.seconds(5)) is .Got(true)) { no_longer(at, piece); continue }
                     let said: std.sync.Mutex<(bool, str)> = std.sync.Mutex.new((false, "the tool crashed"))
-                    let _ = std.tasks.catch_trap { => let r = if piece.what is .Claude { agent, new, all, session, model, system, check } { if claude is .Some(c) { if boxed(c) { run_boxed(p, c, piece, agent, new, all, session, model, system, check) } else { run_claude(c, piece, new, all, session, model, system) } } else { perform(piece) } } else if piece.what is .Away { state, len, command, bring } { if lends is .Some((machine, b)) { run_away(p, machine, b, piece, state, len, command, bring, arriving) } else { perform(piece) } } else { perform(piece) }; said.with { mut s => s = r } }
+                    let _ = std.tasks.catch_trap { => let r = carried_out(p, skill, piece, arriving); said.with { mut s => s = r } }
                     let (ok, text) = std.sync.Mutex.into_inner(move said)
-                    if claude is .Some(_) && !ok && text.starts_with(AGAIN) { let until = now_ms() + SPENT; rest.with { mut r => r = (until, true) } }
+                    if skill is .Claude { .. } && !ok && text.starts_with(AGAIN) { let until = now_ms() + SPENT; rest.with { mut r => r = (until, true) } }
                     // Until its order has heard, this counts as being at it: so nobody else is given the piece.
                     while !cells.pool_over(p) {
                         if cells.pool_ask(p, piece.by, Works.msg_done(piece.item, ok, text.clone()), std.time.seconds(5)) is .Got(true) { break }
@@ -63,20 +62,20 @@ fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack
                         if Store.keep(piece.work, piece.item, ok, text) { break }
                         std.sys.Clock.sleep(std.time.millis(200))
                     }
-                    at.with { mut v => v.retain { x => x != (piece.by, piece.work, piece.item) } }
+                    no_longer(at, piece)
                 }
             })
         }
         while !cells.pool_over(p) {
             let busy = at.with { mut v => v.clone() }
             let offered = offers.clone()
-            if claude is .Some(c) { match fit(c, rest, busy.is_empty()) { .Ready => offered.push(CLAUDE_CODE.clone()), .Spent => offered.push("~$CLAUDE_CODE"), .Unfit => () } }
+            if skill is .Claude { c } { match fit(c, rest, busy.is_empty()) { .Ready => offered.push(CLAUDE_CODE.clone()), .Spent => offered.push("~$CLAUDE_CODE"), .Unfit => () } }
             let more = cells.pool_ask(p, board(cells.machines(p)), Board.msg_take(name.clone(), offered, at_once - busy.len(), busy, now_ms()), std.time.seconds(2))
             if more is .Got(all) { for x in all { at.with { mut v => v.push((x.by, x.work, x.item)) }; let _ = todo.try_send(x.clone()) } }
             std.sys.Clock.sleep(POLL)
         }
         // What Claude Code does here ends, as somebody else will be asked to go on with it.
-        if claude is .Some(_) { let left = at.with { mut v => v.clone() }; for (_, work, _) in left { stop_claude(work) } }
+        if skill is .Claude { .. } { let left = at.with { mut v => v.clone() }; for (_, work, _) in left { stop_claude(work) } }
         todo.close()
         for t in move ts { std.tasks.Task.join_ok(move t) }
     }
@@ -86,7 +85,16 @@ fn hands<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack
     let _ = std.sync.Mutex.into_inner(move arriving)
 }
 
-enum Fit { Ready, Spent, Unfit }
+fn no_longer(at: std.sync.Mutex<Vec<(cells.Id<Work>, u64, u64)>>, p: Piece) { at.with { mut v => v.retain { x => x != (p.by, p.work, p.item) } } }
+/// `arriving`: one lets files of others in at a time.
+fn carried_out<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, skill: Skill, piece: Piece, arriving: std.sync.Mutex<u64>) -> (bool, str)
+    needs { cells.Room, capsule.Jail, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+    if skill is .Claude { c } { if piece.what is .Claude { step } { return if boxed(c) { run_boxed(p, c, piece, step) } else { run_claude(c, piece, step) } } }
+    if skill is .Away { machine, lends } { if piece.what is .Away { state, len, command, bring } { return run_away(p, machine, lends, piece, state, len, command, bring, arriving) } }
+    perform(piece)
+}
+
+@derive(Copy) enum Fit { Ready, Spent, Unfit }
 /// Whether Claude Code can be given something to do now. That it is signed in is looked at once, and after each time that it could not go on.
 fn fit(c: ClaudeCode, rest: std.sync.Mutex<(u64, bool)>, idle: bool) -> Fit needs { std.sys.Process, std.sys.Clock } {
     let (until, seen) = rest.with { mut r => r }
@@ -101,7 +109,7 @@ fn fit(c: ClaudeCode, rest: std.sync.Mutex<(u64, bool)>, idle: bool) -> Fit need
 }
 
 /// Does one piece, and says whether that went well, and what the model hears.
-pub fn perform(p: Piece) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+fn perform(p: Piece) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
     match p.what {
         .Shell { command } => command_in(p.folder, command.replace("{item}", quoted(p.name)), p.limit)
         .Claude { .. } => (false, "there is no Claude Code here")

@@ -16,6 +16,9 @@ namespace cortex
 /// As in `capsule.Rules`; `env` as `NAME=VALUE`.
 @derive(std.Json, std.Eq) pub struct May { read: Option<Vec<str>>, cache: Option<Vec<str>>, write: Option<Vec<str>>, sites: Option<Vec<str>>, env: Option<Vec<str>>, memory: Option<u64>, processes: Option<u64>, space: Option<u64>, in_memory: Option<bool> }
 
+/// A step that it is to do for `agent`. `new` is for where session `session` is known, and `all` for anywhere else.
+@derive(bind.Pack, std.Eq, std.Show) pub struct ClaudeStep { agent: u64, new: str, all: str, session: str = "", model: str = "", system: str = "", check: str = "" }
+
 /// What it has said, on its way from the machine to the agent.
 @derive(std.Json) struct Answer { text: str, session: str, tokens_in: u64, tokens_out: u64 }
 
@@ -44,9 +47,8 @@ pub fn order_for_claude(t: Talk, me: u64) -> Order {
         }
     }
     let all = if t.lines.len() <= 1 { new.clone() } else { "This talk went on elsewhere until now. What was said:\n\n${told(t.lines)}\n\nGo on with what was said to you last. Whatever you did before has been done, in this folder." }
-    let single: Vec<str> = [""]
     let model = if t.settings.model.len() > CLAUDE_CODE.len() + 1 { t.settings.model[CLAUDE_CODE.len() + 1..t.settings.model.len()].clone() } else { "" }
-    Order { agent: me, call: think_call(t.steps), what: .Claude { agent: me, new, all, session, model, system: t.settings.system.clone(), check: t.settings.check.clone() }, items: single, folder: t.settings.folder.clone(), needs: ["folder:${t.settings.folder}", CLAUDE_CODE.clone()], limit: CLAUDE_TAKES }
+    Order { agent: me, call: think_call(t.steps), what: .Claude { step: ClaudeStep { agent: me, new, all, session, model, system: t.settings.system.clone(), check: t.settings.check.clone() } }, folder: t.settings.folder.clone(), needs: ["folder:${t.settings.folder}", CLAUDE_CODE.clone()], limit: CLAUDE_TAKES }
 }
 fn told(lines: Vec<Line>) -> str {
     let out = ""
@@ -74,37 +76,44 @@ fn before(c: ClaudeCode) -> str {
     s
 }
 fn boxed(c: ClaudeCode) -> bool { c.sandbox ?? true }
-fn program(c: ClaudeCode) -> str { quoted(c.program ?? "claude") }
 
 @derive(std.Json) struct SignedIn { loggedIn: bool, authMethod: Option<str> }
 /// Whether it is there, and signed in with a subscription.
-pub fn claude_ready(c: ClaudeCode) -> bool needs { std.sys.Process } {
+fn claude_ready(c: ClaudeCode) -> bool needs { std.sys.Process } {
     let r = std.sys.command("timeout")
     // In a sandbox nobody is signed in but by a token.
     let none = if boxed(c) { "export CLAUDE_CONFIG_DIR=$$PWD/.agents/none\n" } else { "" }
-    r.args = ["-k", "2", "30", "/bin/sh", "-c", "${before(c)}${none}exec ${program(c)} auth status"]
+    r.args = ["-k", "2", "30", "/bin/sh", "-c", "${before(c)}${none}exec ${quoted(c.program ?? "claude")} auth status"]
     let out = std.sys.Process.run_status(r) catch { _ => return false }
     try { let s = std.json.decode<SignedIn>(out.stdout)?; let how = s.authMethod ?? ""; s.loggedIn && !how.starts_with("api_key") && !how.starts_with("third_party") } catch { _ => false }
 }
 
+/// Its command for the shell. `args` unless the machine has its own.
+fn command_for(exe: str, c: ClaudeCode, s: ClaudeStep, args: Vec<str>) -> str {
+    let line = "${quoted(exe)} -p --output-format json"
+    if s.session != "" { line.push(" --resume ${quoted(s.session)}") }
+    if s.model != "" { line.push(" --model ${quoted(s.model)}") }
+    if s.system != "" { line.push(" --append-system-prompt ${quoted(s.system)}") }
+    for a in c.args ?? args { line.push(" ${quoted(a)}") }
+    line
+}
+fn said_to(s: ClaudeStep) -> str { if s.session == "" { s.all.clone() } else { s.new.clone() } }
+/// Whether it does not know that session: another machine has it.
+fn unknown(s: ClaudeStep, r: (bool, str)) -> bool { s.session != "" && !r.0 && r.1.contains("No conversation found") }
+
 /// Has it do one step on the folder itself. What is said to it goes by way of a file in `.agents`, which is taken away afterwards.
-pub fn run_claude(c: ClaudeCode, p: Piece, new: str, all: str, session: str, model: str, system: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+fn run_claude(c: ClaudeCode, p: Piece, s: ClaudeStep) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
     let here = std.sys.Fs.resolve(".") ?? { return (false, "there is no folder to work from") }
     let file = "$here/.agents/${p.work}"
     try { std.sys.Fs.make_dir_all("$here/.agents")? } catch { _ => return (false, "what is said to Claude Code could not be written") }
-    let r = one_run(c, p, file, if session == "" { all } else { new }, session, model, system)
-    // Another machine has that session.
-    if session != "" && !r.0 && r.1.contains("No conversation found") { r = one_run(c, p, file, all, "", model, system) }
+    let r = one_run(c, p, file, s)
+    if unknown(s, r) { r = one_run(c, p, file, ClaudeStep { session: "", ..s.clone() }) }
     let _ = try std.sys.Fs.remove(file)
     r
 }
-fn one_run(c: ClaudeCode, p: Piece, file: str, text: str, session: str, model: str, system: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
-    try { std.sys.Fs.write(file, std.bytes.of_str(text))? } catch { _ => return (false, "what is said to Claude Code could not be written") }
-    let line = "${program(c)} -p --output-format json"
-    if session != "" { line.push(" --resume ${quoted(session)}") }
-    if model != "" { line.push(" --model ${quoted(model)}") }
-    if system != "" { line.push(" --append-system-prompt ${quoted(system)}") }
-    for a in c.args ?? ["--permission-mode", "acceptEdits"] { line.push(" ${quoted(a)}") }
+fn one_run(c: ClaudeCode, p: Piece, file: str, s: ClaudeStep) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    try { std.sys.Fs.write(file, std.bytes.of_str(said_to(s)))? } catch { _ => return (false, "what is said to Claude Code could not be written") }
+    let line = command_for(c.program ?? "claude", c, s, ["--permission-mode", "acceptEdits"])
     let r = std.sys.command("timeout")
     r.args = ["-k", "10", "${std.num.max(p.limit / 1_000, 1)}", "/bin/sh", "-c", "${before(c)}$line < ${quoted(file)} &
 C=$$!; N=$$(ps -o ppid= -p $$PPID)

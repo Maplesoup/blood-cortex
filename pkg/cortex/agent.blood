@@ -37,9 +37,7 @@ pub service Agents {
     fn say(_s: Mind, i: Input, mut ctx: cells.Context<Mind>) -> cells.Later<bool> { ctx.run(Outside.job_put(ctx.me.number, i), SAVE, Agents.then_kept(i)) }
     fn kept(mut s: Mind, reply: cells.Reply<bool>, i: Input, mut ctx: cells.Context<Mind>) -> bool {
         if !(reply is .Got(true)) { return false }
-        if s.known {
-            let _ = s.talk.hear(i)
-        }
+        if s.known { let _ = s.talk.hear(i) }
         go(mut s, mut ctx)
         true
     }
@@ -132,40 +130,39 @@ pub service Agents {
             if !said_already(s) { s.next.push(match claude_said(text, failed) { .Said { said } => .Said { said: said.clone() }, .No { why } | .Busy { why, .. } => .Over { why: why.clone() } }); go(mut s, mut ctx) }
             return false
         }
-        let open = false
-        for o in s.talk.open { if o.call.id == call && o.result is .None { open = true } }
-        if !open { let _ = s.works.remove(call); return true }
+        if !s.talk.open.any({ o => o.call.id == call && o.result is .None }) { let _ = s.works.remove(call); return true }
         end_call(mut s, call, text, failed)
         go(mut s, mut ctx)
         false
     }
-    fn handed(mut s: Mind, reply: cells.Reply<bool>, call: str, mut ctx: cells.Context<Mind>) { if reply is .Got(true) { return }; s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()) }
+    fn handed(mut s: Mind, reply: cells.Reply<bool>, call: str, mut ctx: cells.Context<Mind>) { if !(reply is .Got(true)) { once_more(mut s, call, mut ctx) } }
     /// Another agent has been told to do this, or has done it.
     fn helped(mut s: Mind, reply: cells.Reply<Option<str>>, call: str, mut ctx: cells.Context<Mind>) {
-        let .Got(end) = reply else { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        let .Got(end) = reply else { once_more(mut s, call, mut ctx); return }
         if end is .Some(text) { if s.known { end_call(mut s, call, text, false); go(mut s, mut ctx) } }
     }
     /// Another agent will hear what this one told it.
     fn told(mut s: Mind, reply: cells.Reply<bool>, call: str, mut ctx: cells.Context<Mind>) {
-        if !(reply is .Got(true)) { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()); return }
+        if !(reply is .Got(true)) { once_more(mut s, call, mut ctx); return }
         if s.known { end_call(mut s, call, "It has been told.", false); go(mut s, mut ctx) }
     }
     fn settled(mut s: Mind, reply: cells.Reply<bool>, keys: Vec<str>) { if reply is .Got(true) { for k in keys { if !s.settled.contains(k) { s.settled.push(k.clone()) } } } }
-
-    /// What it has been through, or nothing if it has yet to read that.
-    fn look(s: Mind) -> Option<Talk> { if s.known { .Some(s.talk.clone()) } else { .None } }
 }
 
 fn forget(mut s: Mind) { s.known = false; s.reading = false; s.saving = []; s.next = []; s.asked = 0; s.sent = []; s.fresh = []; s.since = 0 }
 /// Whether the answer to the model's step is waiting to be saved, or its end.
-fn said_already(s: Mind) -> bool { for v in [s.saving.clone(), s.next.clone()] { for e in v { if e is .Said { .. } { return true }; if e is .Over { .. } { return true } } }; false }
+fn said_already(s: Mind) -> bool { s.saving.any({ e => ends_step(e) }) || s.next.any({ e => ends_step(e) }) }
+fn ends_step(e: Event) -> bool { e is .Said { .. } || e is .Over { .. } }
+fn ends_call(e: Event, call: str) -> bool { if e is .Ended { call: c, .. } { c == call } else { false } }
+/// What was asked for has not got through: it is asked for again soon.
+fn once_more(mut s: Mind, call: str, mut ctx: cells.Context<Mind>) { s.sent.retain { c => c != call }; ctx.after(std.time.seconds(1), Agents.msg_poke()) }
 fn end_call(mut s: Mind, call: str, text: str, failed: bool) {
-    for v in [s.saving.clone(), s.next.clone()] { for e in v { if e is .Ended { call: c, .. } { if c == call { return } } } }
+    if s.saving.any({ e => ends_call(e, call) }) || s.next.any({ e => ends_call(e, call) }) { return }
     s.next.push(.Ended { call: call.clone(), text: cut_short(text), failed })
 }
-fn save(s: Mind, mut ctx: cells.Context<Mind>) { ctx.run(Outside.job_append(ctx.me.number, s.seq, s.saving.clone()), SAVE, Agents.then_saved(s.seq)) }
+fn save(s: Mind, mut ctx: cells.Context<Mind>) { ctx.run(Outside.job_append(ctx.me.number, s.seq, s.saving), SAVE, Agents.then_saved(s.seq)) }
 fn think(s: Mind, mut ctx: cells.Context<Mind>) {
-    let ask = Ask { agent: ctx.me.number, step: s.talk.steps, settings: s.talk.settings.clone(), lines: s.talk.lines.clone(), tools: if s.talk.last_step() { [] } else { tools_of(s.talk.settings) } }
+    let ask = Ask { agent: ctx.me.number, step: s.talk.steps, settings: s.talk.settings.clone(), lines: s.talk.lines.clone(), last: s.talk.last_step() }
     ctx.run(Model.job_ask(ask), THINK, Agents.then_replied(s.talk.steps))
 }
 
