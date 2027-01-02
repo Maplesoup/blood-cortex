@@ -2,6 +2,7 @@
 Workspace {
     members: [
         "std",
+        "apps/capsule",
         "apps/cortex",
         "apps/graft",
         "apps/poke",

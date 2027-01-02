@@ -1,5 +1,6 @@
 # What setup.sh fetches, and what is built.
 /std/
+/apps/capsule/
 /apps/graft/
 /apps/poke/
 /pkg/bsqlite/
