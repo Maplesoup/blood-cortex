@@ -17,5 +17,6 @@
 /pkg/tls/
 /pkg/verify/
 /pkg/walk/
+/bin/
 /releases/
 /.graft/
